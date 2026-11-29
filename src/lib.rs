@@ -4467,7 +4467,7 @@ impl Device for X86 {
         if let Some(jit) = session.jit.as_mut() {
             jit.flush();
         }
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             session.state = State::new(self.cfg.variant);
         } else {
             // A warm reset is a pulse on the RESET pin, and on an 8086 that is
@@ -4479,7 +4479,7 @@ impl Device for X86 {
             session.state.queue.flush();
         }
         drop(session);
-        if kind == ResetKind::Cold {
+        if kind.is_power_on() {
             self.lines.restore((false, false, false, 0));
             // **The A20 mask is deliberately not touched here.** The gate is
             // not in the processor — it is a chipset AND gate on the address
