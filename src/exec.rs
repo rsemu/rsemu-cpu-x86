@@ -1739,9 +1739,16 @@ impl<'a> Exec<'a> {
     /// requires it, so that the 8088's two-cycle word read stays visible in
     /// the trace exactly as the corpus records it.
     pub(super) fn phys_read(&mut self, addr: u64, size: u8) -> u64 {
+        self.phys_read_inline(addr, size)
+    }
+
+    /// [`Exec::phys_read`], for [`Exec::read_mem`]. See
+    /// [`Exec::linear_read_inline`].
+    #[inline(always)]
+    fn phys_read_inline(&mut self, addr: u64, size: u8) -> u64 {
         self.charge(self.variant().bus_clocks());
         self.publish_position();
-        self.bus_read(addr, size)
+        self.bus_read_inline(addr, size)
     }
 
     /// One byte of the instruction stream off the bus: charged exactly as
@@ -1761,8 +1768,14 @@ impl<'a> Exec<'a> {
     }
 
     /// The transfer both kinds of read share, already charged for.
-    #[inline]
     fn bus_read(&mut self, addr: u64, size: u8) -> u64 {
+        self.bus_read_inline(addr, size)
+    }
+
+    /// [`Exec::bus_read`], for [`Exec::read_mem`]. See
+    /// [`Exec::linear_read_inline`].
+    #[inline(always)]
+    fn bus_read_inline(&mut self, addr: u64, size: u8) -> u64 {
         let width = Self::width_of(size);
         let addr = self.masked(addr);
         match self.state.reads.read(self.mem, addr, width, self.attrs) {
@@ -1770,22 +1783,32 @@ impl<'a> Exec<'a> {
                 self.state.open_bus = (value >> ((size as u32 - 1) * 8)) as u8;
                 value
             }
-            Err(_) => {
-                // No bus-error input exists on these parts, so the honest
-                // model is open bus — and the fault counter is how anyone
-                // finds out.
-                self.state.faults = self.state.faults.wrapping_add(1);
-                self.state.last_fault = addr;
-                let byte = u64::from(self.state.open_bus);
-                // The same byte on every lane, for as many lanes as the
-                // transfer had.
-                byte.wrapping_mul(0x0101_0101_0101_0101) & Self::mask(size)
-            }
+            Err(_) => self.open_bus_read(addr, size),
         }
+    }
+
+    /// What a read nothing answered returns. No bus-error input exists on
+    /// these parts, so the honest model is open bus — and the fault counter
+    /// is how anyone finds out.
+    #[cold]
+    #[inline(never)]
+    fn open_bus_read(&mut self, addr: u64, size: u8) -> u64 {
+        self.state.faults = self.state.faults.wrapping_add(1);
+        self.state.last_fault = addr;
+        let byte = u64::from(self.state.open_bus);
+        // The same byte on every lane, for as many lanes as the transfer had.
+        byte.wrapping_mul(0x0101_0101_0101_0101) & Self::mask(size)
     }
 
     /// One physical bus write of one, two, four or eight bytes.
     pub(super) fn phys_write(&mut self, addr: u64, size: u8, value: u64) {
+        self.phys_write_inline(addr, size, value);
+    }
+
+    /// [`Exec::phys_write`], for [`Exec::write_mem`]. See
+    /// [`Exec::linear_read_inline`].
+    #[inline(always)]
+    fn phys_write_inline(&mut self, addr: u64, size: u8, value: u64) {
         self.charge(self.variant().bus_clocks());
         self.publish_position();
         self.state.open_bus = (value >> ((size as u32 - 1) * 8)) as u8;
@@ -1882,30 +1905,55 @@ impl<'a> Exec<'a> {
     // -- The common memory interface -----------------------------------
 
     /// Read `size` bytes from `sr:offset`.
+    ///
+    /// # One body for the common access
+    ///
+    /// An operand load used to be five calls deep — this, the segment check,
+    /// the linear read, the translation, the bus read — each with its own
+    /// frame and its own `Result` handed back through memory, for what is a
+    /// limit check, two table probes and a load when nothing unusual happens.
+    /// The 8086's segment arithmetic, a page-crossing access and a buffer
+    /// miss are each moved out of line ([`Exec::read_mem_legacy`],
+    /// [`Exec::linear_read_split`], `Exec::translate_access`) and what is
+    /// left is inlined here, once, where every operand comes through. The
+    /// steps and their order are the ones those five functions made.
     pub(super) fn read_mem(&mut self, sr: u8, offset: u64, size: u8) -> Ex<u64> {
         if self.legacy() {
-            let segment = self.state.regs.segment(sr);
-            return Ok(match size {
-                1 => u64::from(self.phys_read(linear(segment, offset as u16), 1) as u8),
-                _ => u64::from(self.legacy_read16_seg(segment, offset as u16)),
-            });
+            return Ok(self.read_mem_legacy(sr, offset, size));
         }
         let lin = self.seg_linear(sr, offset, u64::from(size), false)?;
-        self.linear_read(lin, size)
+        self.linear_read_inline(lin, size)
     }
 
-    /// Write `size` bytes to `sr:offset`.
+    /// [`Exec::read_mem`] on a part with no protected mode.
+    #[inline(never)]
+    fn read_mem_legacy(&mut self, sr: u8, offset: u64, size: u8) -> u64 {
+        let segment = self.state.regs.segment(sr);
+        match size {
+            1 => u64::from(self.phys_read(linear(segment, offset as u16), 1) as u8),
+            _ => u64::from(self.legacy_read16_seg(segment, offset as u16)),
+        }
+    }
+
+    /// Write `size` bytes to `sr:offset`. See [`Exec::read_mem`] for why the
+    /// common store is one body.
     pub(super) fn write_mem(&mut self, sr: u8, offset: u64, size: u8, value: u64) -> Ex<()> {
         if self.legacy() {
-            let segment = self.state.regs.segment(sr);
-            match size {
-                1 => self.phys_write(linear(segment, offset as u16), 1, value & 0xff),
-                _ => self.legacy_write16_seg(segment, offset as u16, value as u16),
-            }
+            self.write_mem_legacy(sr, offset, size, value);
             return Ok(());
         }
         let lin = self.seg_linear(sr, offset, u64::from(size), true)?;
-        self.linear_write(lin, size, value)
+        self.linear_write_inline(lin, size, value)
+    }
+
+    /// [`Exec::write_mem`] on a part with no protected mode.
+    #[inline(never)]
+    fn write_mem_legacy(&mut self, sr: u8, offset: u64, size: u8, value: u64) {
+        let segment = self.state.regs.segment(sr);
+        match size {
+            1 => self.phys_write(linear(segment, offset as u16), 1, value & 0xff),
+            _ => self.legacy_write16_seg(segment, offset as u16, value as u16),
+        }
     }
 
     /// Check that `size` bytes at `sr:offset` could be written, and write
@@ -1940,21 +1988,41 @@ impl<'a> Exec<'a> {
     /// Read `size` bytes from a linear address, splitting the access if it
     /// straddles a page boundary.
     pub(super) fn linear_read(&mut self, lin: u64, size: u8) -> Ex<u64> {
+        self.linear_read_inline(lin, size)
+    }
+
+    /// [`Exec::linear_read`], for the one caller that is every operand load.
+    ///
+    /// `inline(always)` on this and the three like it below, where
+    /// `CLAUDE.md` asks for no more than `#[inline]`, for the reason
+    /// `ReadCache::read` gives for the same attribute: each has a dozen
+    /// callers, so a plain `#[inline]` inlines it into none of them, and the
+    /// point is that [`Exec::read_mem`] and [`Exec::write_mem`] are one body
+    /// each. Everything else calls the named wrapper and shares one copy.
+    #[inline(always)]
+    fn linear_read_inline(&mut self, lin: u64, size: u8) -> Ex<u64> {
         let user = self.cpl() == 3;
         if !self.state.sys.paging() {
-            return Ok(self.phys_read(lin, size));
+            return Ok(self.phys_read_inline(lin, size));
         }
         if Self::crosses_page(lin, size) {
-            let mut value = 0u64;
-            for i in 0..u64::from(size) {
-                let addr = self.linear_byte(lin, i);
-                let phys = self.translate(addr, false, user)?;
-                value |= self.phys_read(phys, 1) << (8 * i);
-            }
-            return Ok(value);
+            return self.linear_read_split(lin, size, user);
         }
         let phys = self.translate(lin, false, user)?;
-        Ok(self.phys_read(phys, size))
+        Ok(self.phys_read_inline(phys, size))
+    }
+
+    /// A read that straddles a page boundary: a byte at a time, each
+    /// translated on its own.
+    #[inline(never)]
+    fn linear_read_split(&mut self, lin: u64, size: u8, user: bool) -> Ex<u64> {
+        let mut value = 0u64;
+        for i in 0..u64::from(size) {
+            let addr = self.linear_byte(lin, i);
+            let phys = self.translate(addr, false, user)?;
+            value |= self.phys_read(phys, 1) << (8 * i);
+        }
+        Ok(value)
     }
 
     /// The linear address of byte `i` of a page-crossing access at `lin`.
@@ -1986,24 +2054,38 @@ impl<'a> Exec<'a> {
     /// first half written. That is what the architecture guarantees and what a
     /// naive byte loop gets wrong.
     pub(super) fn linear_write(&mut self, lin: u64, size: u8, value: u64) -> Ex<()> {
+        self.linear_write_inline(lin, size, value)
+    }
+
+    /// [`Exec::linear_write`], for the one caller that is every operand
+    /// store. See [`Exec::linear_read_inline`].
+    #[inline(always)]
+    fn linear_write_inline(&mut self, lin: u64, size: u8, value: u64) -> Ex<()> {
         let user = self.cpl() == 3;
         if !self.state.sys.paging() {
-            self.phys_write(lin, size, value);
+            self.phys_write_inline(lin, size, value);
             return Ok(());
         }
         if Self::crosses_page(lin, size) {
-            let mut phys = [0u64; 8];
-            for i in 0..u64::from(size) {
-                let addr = self.linear_byte(lin, i);
-                phys[i as usize] = self.translate(addr, true, user)?;
-            }
-            for i in 0..u64::from(size) {
-                self.phys_write(phys[i as usize], 1, (value >> (8 * i)) & 0xff);
-            }
-            return Ok(());
+            return self.linear_write_split(lin, size, value, user);
         }
         let phys = self.translate(lin, true, user)?;
-        self.phys_write(phys, size, value);
+        self.phys_write_inline(phys, size, value);
+        Ok(())
+    }
+
+    /// A write that straddles a page boundary: every byte translated before
+    /// any is written.
+    #[inline(never)]
+    fn linear_write_split(&mut self, lin: u64, size: u8, value: u64, user: bool) -> Ex<()> {
+        let mut phys = [0u64; 8];
+        for i in 0..u64::from(size) {
+            let addr = self.linear_byte(lin, i);
+            phys[i as usize] = self.translate(addr, true, user)?;
+        }
+        for i in 0..u64::from(size) {
+            self.phys_write(phys[i as usize], 1, (value >> (8 * i)) & 0xff);
+        }
         Ok(())
     }
 

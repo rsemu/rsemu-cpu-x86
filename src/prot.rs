@@ -1540,6 +1540,7 @@ impl Exec<'_> {
 
     /// Turn a `segment:offset` pair into a linear address, checking the
     /// segment's limit and its access rights on the way.
+    #[inline]
     pub(super) fn seg_linear(&mut self, sr: u8, offset: u64, size: u64, write: bool) -> Ex<u64> {
         let s = self.state.sys.seg(sr);
         let vector = Self::seg_fault_vector(sr);
