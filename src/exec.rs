@@ -95,7 +95,7 @@ use alloc::vec::Vec;
 
 use crate::core::exec::{Access as ExitAccess, Exit, ExitReason};
 use crate::core::sched::TickCursor;
-use crate::core::space::{AddressSpace, DirectSpan, MemAttrs, Perms, ReadCache};
+use crate::core::space::{AccessCache, AddressSpace, DirectSpan, MemAttrs, Perms, ReadCache};
 use crate::core::value::Width;
 
 use super::fpu::{Sse, X87};
@@ -405,6 +405,11 @@ pub(super) struct State {
     /// through [`Exec::bus_read`], and most of them land in a handful of
     /// pages. Derived state: never serialized, and a clone of it is empty.
     pub reads: ReadCache,
+    /// This core's own way to the plain RAM it stores into: every operand
+    /// store, every pushed frame and every accessed-bit write-back goes
+    /// through [`Exec::phys_write`], and nearly all of them land in RAM.
+    /// Derived state: never serialized, and a clone of it is empty.
+    pub stores: AccessCache,
     /// The last value driven on the data bus.
     ///
     /// An 8086 has no bus-error input: an access nothing answers leaves the
@@ -697,6 +702,7 @@ impl State {
     pub(super) fn forget_memory(&mut self) {
         self.fetch = FetchWindow::new();
         self.reads.clear();
+        self.stores.clear();
     }
 
     /// The time-stamp counter as the guest reads it (`RDTSC`, `RDMSR`
@@ -770,6 +776,7 @@ impl State {
             fetch: FetchWindow::new(),
             decoded: DecodeMemo::new(),
             reads: ReadCache::new(),
+            stores: AccessCache::new(),
             open_bus: 0,
             faults: 0,
             last_fault: 0,
@@ -1610,7 +1617,18 @@ impl<'a> Exec<'a> {
         let width = Self::width_of(size);
         let addr = self.masked(addr);
         self.note_write(addr);
-        if self.mem.write(addr, width, value, self.attrs).is_err() {
+        // `AddressSpace::write`, made straight into the store where the
+        // address is plain RAM: the same bytes, the same dirty page, the same
+        // word to the exclusive monitor, and the same error — and for a
+        // device, a hole or a ROM, the same call (`AccessCache::write`). What
+        // a hit skips is the topology guard, a locked exchange to take and a
+        // locked add to drop on every store.
+        if self
+            .state
+            .stores
+            .write(self.mem, addr, width, value, self.attrs)
+            .is_err()
+        {
             self.state.faults = self.state.faults.wrapping_add(1);
             self.state.last_fault = addr;
         }

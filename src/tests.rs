@@ -14369,6 +14369,88 @@ mod fetch_window {
         assert!(!cpu.session.lock().state.fetch.is_direct());
     }
 
+    // ---- Stores (`State::stores`, a `core::space::AccessCache`) ----------
+    //
+    // A store into plain RAM goes straight to the store behind it. The cache
+    // checks the topology generation and which space it is looking at on
+    // every access, so the three ways the answer can change are each a miss.
+
+    /// Where the store tests aim: `mov [0x2000], al`.
+    const STORE: [u8; 3] = [0xa2, 0x00, 0x20];
+    const TARGET: u64 = 0x2000;
+
+    fn set_al(cpu: &X86, value: u8) {
+        let mut regs = cpu.regs();
+        regs.rax = u64::from(value);
+        cpu.set_regs(regs);
+    }
+
+    #[test]
+    fn a_store_after_a_remap_lands_in_the_new_mapping() {
+        let (cpu, ram, mem) = build(true, &STORE);
+        set_al(&cpu, 0x11);
+        cpu.step();
+        assert_eq!(ram.read_u8(TARGET).unwrap(), 0x11);
+        // Another store over the target's page, in front of the first.
+        let other = Arc::new(RamStore::new(0x1000));
+        mem.topology()
+            .map_with_priority(Region::ram("other", other.clone()), TARGET, 1)
+            .unwrap();
+        aim(&cpu);
+        set_al(&cpu, 0x22);
+        cpu.step();
+        assert_eq!(other.read_u8(0).unwrap(), 0x22);
+        assert_eq!(
+            ram.read_u8(TARGET).unwrap(),
+            0x11,
+            "the store went to the RAM that is no longer mapped there"
+        );
+    }
+
+    #[test]
+    fn a_core_moved_to_another_space_stores_into_that_space() {
+        // Two spaces built the same way stand at the same generation, so the
+        // generation alone cannot tell the cache it has been moved.
+        let (cpu, first_ram, first) = build(true, &STORE);
+        let (_, second_ram, second) = build(true, &STORE);
+        assert_eq!(first.generation(), second.generation());
+        set_al(&cpu, 0x11);
+        cpu.step();
+        assert_eq!(first_ram.read_u8(TARGET).unwrap(), 0x11);
+        cpu.attach_space(second);
+        aim(&cpu);
+        set_al(&cpu, 0x22);
+        cpu.step();
+        assert_eq!(second_ram.read_u8(TARGET).unwrap(), 0x22);
+        assert_eq!(first_ram.read_u8(TARGET).unwrap(), 0x11);
+    }
+
+    #[test]
+    fn a_store_to_a_device_is_a_call_to_the_device_every_time() {
+        let log = Arc::new(BusLog::default());
+        log.clear();
+        // The store, twice.
+        let (cpu, ram, mem) = build(true, &[0xa2, 0x00, 0x20, 0xa2, 0x00, 0x20]);
+        // First into RAM, so the cache has an answer for the address...
+        set_al(&cpu, 0x11);
+        cpu.step();
+        assert_eq!(ram.read_u8(TARGET).unwrap(), 0x11);
+        // ...then a device is mapped in front of it.
+        mem.topology()
+            .map_with_priority(Region::io("log", 0x10, log.clone()), TARGET, 1)
+            .unwrap();
+        set_al(&cpu, 0x22);
+        cpu.step();
+        aim(&cpu);
+        cpu.step();
+        assert_eq!(
+            log.entries(),
+            alloc::vec![(0u64, true), (0u64, true)],
+            "one device write per store"
+        );
+        assert_eq!(ram.read_u8(TARGET).unwrap(), 0x11);
+    }
+
     // ---- The decode memo (`exec::DecodeMemo`) ----------------------------
     //
     // The memo is keyed on an instruction's bytes and the width they are
