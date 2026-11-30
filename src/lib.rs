@@ -2439,6 +2439,16 @@ impl Lines {
         self.reset.swap(false, Ordering::AcqRel)
     }
 
+    /// Whether a reset is owed, without consuming the latch.
+    ///
+    /// For a translated block, which cannot fold the latch into the state it
+    /// is running on and has to leave so that its caller does.
+    #[inline]
+    #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+    pub(crate) fn reset_latched(&self) -> bool {
+        self.reset.load(Ordering::Relaxed)
+    }
+
     /// Open or close the A20 gate. `open` is the logical level of the pin.
     fn set_a20(&self, open: bool) {
         let mask = if open { u32::MAX } else { !(1u32 << 20) };

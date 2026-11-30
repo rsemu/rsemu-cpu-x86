@@ -5133,34 +5133,72 @@ fn a_reset_pulsed_inside_a_run_is_taken_at_the_next_instruction() {
         }
     }
 
-    let pc = pc386();
-    let port = Arc::new(ResetPort(Mutex::new(None)));
-    pc.cpu
-        .space()
-        .expect("a memory space")
-        .topology()
-        .map(Region::io("reset", 0x1000, port.clone()), 0x0080_0000)
-        .expect("free above the RAM");
-    *port.0.lock() = Some(Arc::downgrade(&pc.cpu.lines));
-    pc.start_protected();
-    // mov [0x800000], eax ; inc ebx ; inc ebx ; jmp $
-    pc.write(
-        at::CODE0,
-        &[0xa3, 0x00, 0x00, 0x80, 0x00, 0x43, 0x43, 0xeb, 0xfe],
-    );
-    // And `jmp $` at the reset vector, so the core is found where the reset
-    // put it.
-    pc.rom(0xfff0, &[0xeb, 0xfe]);
-    let mut regs = pc.regs();
-    regs.rbx = 0;
-    pc.cpu.set_regs(regs);
-    pc.cpu.run(1_000);
-    let regs = pc.regs();
-    assert_eq!(
-        regs.rbx, 0,
-        "the reset sequence ran before either increment"
-    );
-    assert_eq!((regs.cs, regs.rip), (0xf000, 0xfff0));
+    // On every engine this build has, the interpreter first: it is the
+    // oracle, and a translated block that ran on past its own store would
+    // have executed two instructions on a processor that had been reset.
+    #[allow(unused_mut)]
+    let mut engines = alloc::vec![super::Engine::Interp];
+    #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+    engines.extend([super::Engine::Jit, super::Engine::JitHost]);
+    let mut oracle = None;
+    for engine in engines {
+        let pc = pc386();
+        let cpu = X86::new(
+            Config::default()
+                .with_variant(Variant::I80486)
+                .with_features(Variant::I80486.features()),
+        )
+        .with_engine(engine);
+        cpu.attach_space(pc.cpu.space().expect("a memory space"));
+        cpu.attach_io_space(pc.cpu.io_space().expect("an I/O space"));
+        let pc = Pc {
+            cpu: Arc::new(cpu),
+            ..pc
+        };
+        let port = Arc::new(ResetPort(Mutex::new(None)));
+        pc.cpu
+            .space()
+            .expect("a memory space")
+            .topology()
+            .map(Region::io("reset", 0x1000, port.clone()), 0x0080_0000)
+            .expect("free above the RAM");
+        *port.0.lock() = Some(Arc::downgrade(&pc.cpu.lines));
+        pc.start_protected();
+        // inc ecx ; inc ecx ; mov [0x800000], eax ; inc ebx ; inc ebx ; jmp $
+        // -- the store in the middle of a straight line, so that a block
+        // holds instructions on both sides of it.
+        pc.write(
+            at::CODE0,
+            &[
+                0x41, 0x41, 0xa3, 0x00, 0x00, 0x80, 0x00, 0x43, 0x43, 0xeb, 0xfe,
+            ],
+        );
+        // And `jmp $` at the reset vector, so the core is found where the
+        // reset put it.
+        pc.rom(0xfff0, &[0xeb, 0xfe]);
+        let mut regs = pc.regs();
+        regs.rbx = 0;
+        regs.rcx = 0;
+        pc.cpu.set_regs(regs);
+        assert_eq!(pc.cpu.run_budget(1_000), 1_000);
+        let regs = pc.regs();
+        assert_eq!(regs.rcx, 2, "{engine:?}: the store was reached");
+        assert_eq!(
+            regs.rbx, 0,
+            "{engine:?}: the reset sequence ran before either increment"
+        );
+        assert_eq!((regs.cs, regs.rip), (0xf000, 0xfff0), "{engine:?}");
+        // The same instruction and the same cycle as the interpreter.
+        let seen = (regs, pc.cpu.cycles(), pc.cpu.cycle_debt());
+        assert_eq!(*oracle.get_or_insert(seen), seen, "{engine:?}");
+        #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+        if engine != super::Engine::Interp {
+            // The store itself ran in a block, or this compared the
+            // interpreter with itself.
+            let stats = pc.cpu.jit_stats().expect("a translating core");
+            assert!(stats.retired >= 3, "{engine:?}: {stats:?}");
+        }
+    }
 }
 
 /// And the counter a guest reads carries none of that debt.

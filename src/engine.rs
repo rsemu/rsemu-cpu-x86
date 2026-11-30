@@ -875,9 +875,19 @@ enum Admit {
 /// First in the chain because it is the cheapest to be false: one relaxed
 /// load on a board with no local controller, which is every board that was
 /// paying nothing for this before.
+///
+/// # The reset latch, which is the same shape
+///
+/// `RESET` latches outside the execution lock and becomes state where a run
+/// folds it in: before every instruction under the interpreter, and once per
+/// `X86::advance` here. A store that pulls the pin — a reset-control register
+/// behind a memory-mapped bridge — therefore latched a reset the rest of the
+/// chain ran straight past. The latch is one more load, and a block that
+/// finds it set leaves at its next boundary for the caller to fold it in.
 #[inline]
 fn pins_pending(lines: &Lines, iflag: bool) -> bool {
     lines.intc_wants_poll()
+        || lines.reset_latched()
         || lines.init_latched()
         || lines.init_held()
         || lines.startup_pending().is_some()
