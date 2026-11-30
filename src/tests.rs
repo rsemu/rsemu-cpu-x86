@@ -4813,6 +4813,130 @@ fn the_scheduler_budget_is_never_overshot_and_the_debt_is_paid_back() {
     );
 }
 
+/// A budget is interpreted under one acquisition of the session lock, by one
+/// `Exec` (`X86::interpret`), and that must be the run the per-instruction
+/// loop it replaced would have made: the same instruction to stop on, the same
+/// clocks, the same debt.
+///
+/// The second machine is driven by `X86::step` alone, with `run_budget`'s
+/// accounting written out here, so the comparison is against the definition
+/// and not against the same loop twice. The budgets sweep from one tick to a
+/// couple of hundred, so the boundary lands on every phase of the loop, and
+/// the loop loads and stores as well as counting.
+#[test]
+fn a_budget_run_under_one_lock_is_the_steps_it_replaces() {
+    // inc eax ; mov [0x2000], eax ; add ebx, [0x2000] ; push eax ; pop ecx ;
+    // jmp back
+    let code = [
+        0x40, 0xa3, 0x00, 0x20, 0x00, 0x00, 0x03, 0x1d, 0x00, 0x20, 0x00, 0x00, 0x50, 0x59, 0xeb,
+        0xf0,
+    ];
+    let run = pc386();
+    let stepped = pc386();
+    for pc in [&run, &stepped] {
+        pc.start_protected();
+        pc.write(at::CODE0, &code);
+    }
+    let mut debt = 0u64;
+    for round in 0..400u64 {
+        let ticks = 1 + (round * 7) % 211;
+        assert_eq!(run.cpu.run_budget(ticks), ticks);
+        if debt >= ticks {
+            debt -= ticks;
+        } else {
+            let allowance = ticks - debt;
+            let mut used = 0;
+            while used < allowance {
+                used += stepped.cpu.step();
+            }
+            debt = used - allowance;
+        }
+        assert_eq!(run.regs(), stepped.regs(), "round {round}");
+        assert_eq!(run.cpu.cycles(), stepped.cpu.cycles(), "round {round}");
+        assert_eq!(run.cpu.cycle_debt(), debt, "round {round}");
+    }
+    assert!(run.regs().rax > 100, "the loop ran");
+}
+
+/// A step that charges nothing ends a run without losing what ran before it:
+/// the clocks of the instructions ahead of a `HLT` are reported by the call
+/// that executed them, and the zero that means *stop* by the next one.
+#[test]
+fn a_halt_in_the_middle_of_a_run_reports_what_ran_before_it() {
+    let run = pc386();
+    let stepped = pc386();
+    for pc in [&run, &stepped] {
+        pc.start_protected();
+        // inc eax ; inc eax ; hlt
+        pc.write(at::CODE0, &[0x40, 0x40, 0xf4]);
+    }
+    let by_step: u64 = (0..3).map(|_| stepped.cpu.step()).sum();
+    assert_eq!(stepped.cpu.step(), 0, "halted");
+    assert_eq!(run.cpu.run(1_000_000), by_step);
+    assert!(run.cpu.is_halted());
+    assert_eq!(run.regs(), stepped.regs());
+    assert_eq!(run.cpu.run(1_000_000), 0, "and the next run is the stop");
+}
+
+/// The reset latch is read before every instruction of a run, not once at
+/// the top of it: a pulse raised by the run's own instruction — here a store
+/// into a region whose device pulls the pin — is taken at the next boundary.
+#[test]
+fn a_reset_pulsed_inside_a_run_is_taken_at_the_next_instruction() {
+    use crate::core::space::{MemAttrs, MemOps, MemResult};
+    use crate::core::sync::Mutex;
+    use alloc::sync::Weak;
+
+    #[derive(Debug)]
+    struct ResetPort(Mutex<Option<Weak<super::Lines>>>);
+    impl MemOps for ResetPort {
+        fn read(&self, _offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+            dst.fill(0);
+            Ok(())
+        }
+        fn write(&self, _offset: u64, _src: &[u8], _attrs: MemAttrs) -> MemResult {
+            // Cloned out, so the pin is driven with this device's lock
+            // released (the re-entrancy contract).
+            let lines = self.0.lock().as_ref().and_then(Weak::upgrade);
+            // The latch the `reset` pin drives, which is an atomic outside
+            // the execution lock for exactly this caller.
+            if let Some(lines) = lines {
+                lines.request_reset();
+            }
+            Ok(())
+        }
+    }
+
+    let pc = pc386();
+    let port = Arc::new(ResetPort(Mutex::new(None)));
+    pc.cpu
+        .space()
+        .expect("a memory space")
+        .topology()
+        .map(Region::io("reset", 0x1000, port.clone()), 0x0080_0000)
+        .expect("free above the RAM");
+    *port.0.lock() = Some(Arc::downgrade(&pc.cpu.lines));
+    pc.start_protected();
+    // mov [0x800000], eax ; inc ebx ; inc ebx ; jmp $
+    pc.write(
+        at::CODE0,
+        &[0xa3, 0x00, 0x00, 0x80, 0x00, 0x43, 0x43, 0xeb, 0xfe],
+    );
+    // And `jmp $` at the reset vector, so the core is found where the reset
+    // put it.
+    pc.rom(0xfff0, &[0xeb, 0xfe]);
+    let mut regs = pc.regs();
+    regs.rbx = 0;
+    pc.cpu.set_regs(regs);
+    pc.cpu.run(1_000);
+    let regs = pc.regs();
+    assert_eq!(
+        regs.rbx, 0,
+        "the reset sequence ran before either increment"
+    );
+    assert_eq!((regs.cs, regs.rip), (0xf000, 0xfff0));
+}
+
 /// And the counter a guest reads carries none of that debt.
 ///
 /// `State::cycles` is charged whole instructions, so a core that stopped
@@ -7276,6 +7400,33 @@ mod long_mode {
                 assert!(pc.exit(1_000).is_some(), "{engine:?}");
                 assert!(pc.exit(1_000).is_none(), "{engine:?}");
                 expect(&pc, &[("int-0x81", false, 1)]);
+            }
+        }
+
+        /// `CR2` is put back by a `#PF` the host takes to what it was when
+        /// the faulting *instruction* began (`Exec::cr2_entry`), and one
+        /// `Exec` now serves a whole run — so the value has to be taken again
+        /// at every instruction (`Exec::rearm`). Here the instruction before
+        /// the fault writes `CR2`, and that is the value the host must find.
+        #[test]
+        fn a_host_taken_page_fault_restores_cr2_as_its_own_instruction_found_it() {
+            for engine in engines() {
+                // mov eax, 0x1234 ; mov cr2, rax ; mov rbx, 0x800000 ;
+                // mov rax, [rbx] ; hlt
+                let code = [
+                    0xb8, 0x34, 0x12, 0x00, 0x00, 0x0f, 0x22, 0xd0, 0x48, 0xc7, 0xc3, 0x00, 0x00,
+                    0x80, 0x00, 0x48, 0x8b, 0x03, 0xf4,
+                ];
+                let pc = Pc::long64(engine, &code);
+                pc.cpu.set_exit_mask(ExitMask::NONE.with(ExitReason::FAULT));
+                let exit = pc.exit(100_000).expect("an exit");
+                assert_eq!(exit.reason, ExitReason::FAULT, "{engine:?}");
+                assert_eq!(
+                    FaultDetail::from_detail(exit.detail).vector,
+                    14,
+                    "{engine:?}"
+                );
+                assert_eq!(pc.cpu.sys().cr2, 0x1234, "{engine:?}");
             }
         }
 

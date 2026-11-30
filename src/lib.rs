@@ -2399,7 +2399,15 @@ impl Lines {
     }
 
     /// Consume the latch, reporting whether a reset was owed.
+    ///
+    /// Loaded before it is swapped, for the reason
+    /// [`take_init_request`](Lines::take_init_request) gives — and this one is
+    /// read before every instruction.
+    #[inline]
     fn take_reset_request(&self) -> bool {
+        if !self.reset.load(Ordering::Relaxed) {
+            return false;
+        }
         self.reset.swap(false, Ordering::AcqRel)
     }
 
@@ -3485,13 +3493,59 @@ impl X86 {
     /// nothing: `(0, Some(exit))` is a stop, where `(0, None)` is a core with
     /// nothing to do.
     pub fn step_to_exit(&self) -> (u64, Option<Exit>) {
+        self.interpret(0)
+    }
+
+    /// Interpret instructions until `remaining` clocks have been charged, and
+    /// at least one — so `interpret(0)` is exactly one step.
+    ///
+    /// # What is held across the run, and why that is the same machine
+    ///
+    /// One acquisition of the session lock and one [`Exec`] serve every
+    /// instruction of the run, where each used to take its own. Taking the
+    /// lock, splitting the session, folding the bind-time requester into a
+    /// [`Config`] and building an `Exec` — a copy of the register file and a
+    /// cleared page list among its fields — came to about two hundred host
+    /// instructions per guest instruction, on a core whose commonest
+    /// instruction needs fewer than that to execute.
+    ///
+    /// Each thing the per-step path did between two instructions is still
+    /// done between two instructions:
+    ///
+    /// * **The reset latch** is read before every step, as it was. It is an
+    ///   atomic outside the lock, so reading it under the lock is the same
+    ///   read; it is loaded before it is swapped, for the reason
+    ///   [`Lines::take_init_request`] gives.
+    /// * **The local controller** is asked with *no* lock held, which is what
+    ///   [`LocalController::take_startup`] is promised. So a core that has one
+    ///   wired still runs one instruction per acquisition and asks before
+    ///   each, exactly as before — it keeps the old cost for that reason and
+    ///   only for that one.
+    /// * **The published position** is [`Position::origin`] plus what this
+    ///   `Exec` has charged ([`Exec::publish_position`]), and one `Exec` over
+    ///   the run accumulates the charge the origin used to be advanced by
+    ///   after every step — the same sum, the way `engine::advance` has always
+    ///   carried it across a chain of blocks.
+    /// * **Per-step bookkeeping** — the effective address, the page list, the
+    ///   `CR2` a host-taken fault restores — is reset by [`Exec::rearm`].
+    ///
+    /// The run ends where the callers' loops would have ended it: at the
+    /// first instruction that takes the charge to `remaining`, at an
+    /// [`Exit`], and at a step that charged nothing — whose zero the *next*
+    /// call reports, with nothing charged before it, so a caller reads *stop*
+    /// exactly where it did.
+    ///
+    /// What does change is who waits: a thread asking this core for its
+    /// registers mid-run now waits for the run rather than for an instruction,
+    /// as it already did under either translating engine.
+    fn interpret(&self, remaining: u64) -> (u64, Option<Exit>) {
         // Ask this core's own interrupt controller what it has, **before** the
         // execution lock is taken: it takes its own, and it may drive this
         // core's `INTR` pin back while it is answering (§4.7). One relaxed load
         // when no such controller is wired, which is every machine in the tree
-        // but a multiprocessor one.
+        // but one with a local APIC.
         self.lines.poll_intc();
-        let reset = self.lines.take_reset_request();
+        let polled = self.lines.has_local_controller();
         let cfg = self.config();
         let mut session = self.session.lock();
         let Session {
@@ -3503,31 +3557,52 @@ impl X86 {
             jit,
             host,
         } = &mut *session;
-        // The `reset` pin latches outside the lock; this is where the latch
-        // becomes execution state, and it happens before the step so a pulse is
-        // honoured at the very next instruction boundary.
-        state.reset_pending |= reset;
+        // Before the space is asked for, so a pulse on a core with no address
+        // space yet is still folded into its state rather than left latched.
+        if self.lines.take_reset_request() {
+            state.reset_pending = true;
+        }
         // Borrowed out of the session, not cloned: the lock is held for the
-        // whole step, so neither space can be detached underneath it, and a
+        // whole run, so neither space can be detached underneath it, and a
         // clone here was two reference-count round trips -- four locked
         // read-modify-writes -- per guest instruction.
         let Some(memory) = memory.as_deref() else {
             return (0, None);
         };
+        // A translation cache has to hear what each interpreted instruction
+        // wrote before the next block runs, so a core that owns one is
+        // stepped singly and drained after the step.
+        #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+        let single = polled || jit.is_some();
+        #[cfg(not(all(feature = "cpu-x86-lift", feature = "jit")))]
+        let single = polled;
         let mut exec = Exec::new(state, memory, io.as_deref(), &cfg, &self.lines)
             .with_position(position.as_ref())
             .with_host(host);
-        let used = exec.step();
-        // One instruction, interpreted, and whatever it wrote handed to the
-        // block cache. A core whose blocks were invalidated only by `advance`
-        // would serve a stale one to anything that mixes this entry point
-        // with the run loop -- a monitor stepping, a test driving the core by
-        // hand.
+        let exit = loop {
+            // The `reset` pin latches outside the lock; this is where the
+            // latch becomes execution state, and it happens before the step so
+            // a pulse is honoured at the very next instruction boundary.
+            if self.lines.take_reset_request() {
+                exec.state.reset_pending = true;
+            }
+            let before = exec.used;
+            exec.step();
+            let exit = exec.exit.take();
+            if exit.is_some() || single || exec.used == before || exec.used >= remaining {
+                break exit;
+            }
+            exec.rearm();
+        };
+        // What was interpreted, handed to the block cache. A core whose blocks
+        // were invalidated only by `advance` would serve a stale one to
+        // anything that mixes this entry point with the run loop -- a monitor
+        // stepping, a test driving the core by hand.
         #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
         if let Some(jit) = jit.as_mut() {
             jit.note_writes(&mut exec);
         }
-        let exit = exec.exit.take();
+        let used = exec.used;
         if let Some(position) = position {
             position.origin = position.origin.wrapping_add(used);
         }
@@ -3597,7 +3672,7 @@ impl X86 {
             }
             return (used, exit);
         }
-        self.step_to_exit()
+        self.interpret(remaining)
     }
 
     /// Execute until at least `budget` cycles have been charged.

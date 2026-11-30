@@ -827,6 +827,31 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// Put the per-step bookkeeping back to what [`Exec::new`] leaves it at,
+    /// between two steps of one borrow.
+    ///
+    /// Everything `new` initialises is either here or is deliberately kept:
+    ///
+    /// * [`Exec::used`] accumulates — it is the charge of the whole borrow,
+    ///   which is what the published position and the time-stamp counter are
+    ///   measured with.
+    /// * [`Exec::entry`] and [`Exec::start_ip`] are written by every path
+    ///   that goes on to read them, before it does: [`Exec::instruction`] at
+    ///   its top, and the interrupt paths of [`Exec::step`] before they
+    ///   deliver. Copying the register file here as well would be the second
+    ///   copy per instruction `new` used to make.
+    /// * [`Exec::wrote`]'s entries past [`Exec::wrote_n`] are never read.
+    #[inline]
+    pub(super) fn rearm(&mut self) {
+        self.ea = None;
+        self.nesting = 0;
+        self.wrote_n = 0;
+        self.wrote_over = false;
+        self.exit = None;
+        self.insn_len = 0;
+        self.cr2_entry = self.state.sys.cr2;
+    }
+
     /// Lend this borrow what the host has armed (`core::exec`, issue #35).
     ///
     /// Attached only when something *is* armed, so that a core nobody asked
