@@ -1996,6 +1996,9 @@ impl<'a> Exec<'a> {
 
     /// Read `size` bytes from a linear address, splitting the access if it
     /// straddles a page boundary.
+    // Only the translated engines call this; the interpreter's operand
+    // paths use the inlined body directly.
+    #[cfg(feature = "cpu-x86-lift")]
     pub(super) fn linear_read(&mut self, lin: u64, size: u8) -> Ex<u64> {
         self.linear_read_inline(lin, size)
     }
@@ -2062,6 +2065,9 @@ impl<'a> Exec<'a> {
     /// writing either byte, so a fault on the second page does not leave the
     /// first half written. That is what the architecture guarantees and what a
     /// naive byte loop gets wrong.
+    // Only the translated engines call this; the interpreter's operand
+    // paths use the inlined body directly.
+    #[cfg(feature = "cpu-x86-lift")]
     pub(super) fn linear_write(&mut self, lin: u64, size: u8, value: u64) -> Ex<()> {
         self.linear_write_inline(lin, size, value)
     }
