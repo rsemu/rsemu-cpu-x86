@@ -602,7 +602,7 @@ impl Tlb {
     }
 
     /// The frame a **data** access to `linear` resolves to, if this buffer
-    /// can answer on its own — [`Exec::translate_access`]'s hit, and nothing
+    /// can answer on its own — `Exec::translate_access`'s hit, and nothing
     /// else of it.
     ///
     /// `None` is "ask `translate_access`", never a refusal: that function then
