@@ -581,6 +581,26 @@ impl Tlb {
         }
     }
 
+    /// The frame an instruction **fetch** from `linear` resolves to, if this
+    /// buffer can answer without being synchronised first: it is current for
+    /// `generation`, it has no shadow to keep in step, and the entry permits
+    /// the fetch. `None` is "synchronise and look", never a refusal — see
+    /// [`Tlb::data_hit`], which is the same probe for the other half.
+    #[inline]
+    #[must_use]
+    pub fn fetch_hit(&self, linear: u64, generation: u64, user: bool) -> Option<u64> {
+        #[cfg(feature = "jit")]
+        if self.shadow.is_some() {
+            return None;
+        }
+        if self.generation != generation {
+            return None;
+        }
+        let page = linear >> 12;
+        let entry = &self.insn[(page as usize) % ITLB_ENTRIES];
+        (entry.page == page && (!user || entry.user) && !entry.no_execute).then_some(entry.frame)
+    }
+
     /// The frame a **data** access to `linear` resolves to, if this buffer
     /// can answer on its own — [`Exec::translate_access`]'s hit, and nothing
     /// else of it.

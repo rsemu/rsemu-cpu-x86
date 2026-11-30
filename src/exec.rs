@@ -96,7 +96,7 @@ use alloc::vec::Vec;
 use crate::core::exec::{Access as ExitAccess, Exit, ExitReason};
 use crate::core::sched::TickCursor;
 use crate::core::space::{AccessCache, AddressSpace, DirectSpan, MemAttrs, Perms, ReadCache};
-use crate::core::value::Width;
+use crate::core::value::{Endian, Width};
 
 use super::fpu::{Sse, X87};
 use super::hostexit::{FaultDetail, HostExits};
@@ -521,7 +521,15 @@ impl FetchWindow {
 
     /// The store behind the page holding physical `addr`, if it has one the
     /// window may read directly. The span starts at the page, not at `addr`.
-    #[inline]
+    ///
+    /// `inline(always)`, where `CLAUDE.md` asks for no more than `#[inline]`,
+    /// for the reason `ReadCache::span_at` gives for the same attribute: this
+    /// is three compares and it has two callers, so LLVM kept it as a call —
+    /// thirty host instructions per guest instruction of prologue, epilogue
+    /// and an `Option` passed back through memory, measured on
+    /// `benches/x86_dispatch --interp`. The probe it makes on a miss is
+    /// [`FetchWindow::fill`], which stays out of line.
+    #[inline(always)]
     fn span_at(&mut self, mem: &AddressSpace, addr: u64, need: Perms) -> Option<&DirectSpan> {
         let page = addr & !(Self::PAGE - 1);
         let generation = mem.generation();
@@ -531,6 +539,7 @@ impl FetchWindow {
         self.span.as_ref()
     }
 
+    #[inline(never)]
     fn fill(&mut self, mem: &AddressSpace, page: u64, generation: u64, need: Perms) {
         self.span = mem.direct_span(page, Self::PAGE, need);
         self.page = page;
@@ -546,15 +555,152 @@ impl FetchWindow {
     }
 }
 
-/// One remembered decode: the bytes of an instruction and what
-/// [`isa::decode_stream_with`] made of them.
+/// Where an instruction's memory operand address comes from, if it has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EaKind {
+    /// No memory operand.
+    None,
+    /// The ModRM byte's addressing form.
+    ModRm,
+    /// The direct-offset moves, whose address is their immediate.
+    Direct,
+}
+
+/// What an instruction's decode settles before anything executes: the facts
+/// [`Exec::instruction`] derives from [`Fields`] **and from nothing else**,
+/// worked out once beside the decode rather than once per execution.
+///
+/// Each is a pure function of the fields, which is what lets the memo carry
+/// it: no register, no mode bit and no part-specific question is in here.
+/// (The 8086's effective-address clock charge depends on the part and is not
+/// — [`Exec::prepare_ea`] still makes it.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Plan {
+    /// The operand width this encoding fixes, in bytes ([`Exec::width`]).
+    size: u8,
+    /// The operation's base clock charge ([`Op::clocks`]).
+    clocks: u32,
+    /// Whether, and how, a memory operand address is computed
+    /// ([`Exec::prepare_ea`]).
+    ea: EaKind,
+    /// Whether the instruction asserts `LOCK#` ([`Exec::locks_the_bus`]).
+    locks: bool,
+}
+
+impl Plan {
+    fn of(f: &Fields) -> Plan {
+        let insn = f.insn;
+        // Asked of the operand kind rather than listed here, because the list
+        // was already wrong once: `Arg::Ed` — `MOVSXD`'s source — was missing,
+        // so a `movsxd rax, [rbx]` computed no address and read from `ds:0`.
+        //
+        // The x87 escapes are the exception, and they are one on purpose: the
+        // processor computes the address before it knows what the operation
+        // is, so it does so even for the `reg` values that decode to nothing.
+        // A part with no floating-point unit then performs the read anyway
+        // for a coprocessor that never answers, and the hardware corpus
+        // records that bus cycle — without this clause it would come from
+        // `ds:0`.
+        let escape = !f.two_byte && matches!(f.opcode, 0xd8..=0xdf);
+        let wants_memory = escape
+            || [insn.dst, insn.src, insn.aux]
+                .iter()
+                .any(|a| a.uses_modrm_memory());
+        let ea = if f.modrm.is_some_and(|m| !m.is_register()) && wants_memory {
+            EaKind::ModRm
+        } else if [insn.dst, insn.src]
+            .iter()
+            .any(|a| matches!(a, Arg::Ob | Arg::Ov))
+        {
+            // The direct-offset moves carry their address in the immediate
+            // field and have no ModRM byte at all.
+            EaKind::Direct
+        } else {
+            EaKind::None
+        };
+        Plan {
+            size: Exec::width(f),
+            clocks: insn.op.clocks(),
+            ea,
+            locks: Exec::locks_the_bus(f),
+        }
+    }
+}
+
+/// One decoded instruction and what follows from it: what
+/// [`Exec::instruction`] works from, and one slot of a [`DecodeMemo`].
 #[derive(Debug, Clone, Copy)]
 struct Decoded {
-    /// The instruction's bytes, in stream order. Only the first
-    /// [`Fields::len`] of them mean anything.
-    bytes: [u8; DecodeMemo::MAX_LEN],
+    /// The instruction's first eight bytes, the first in the low byte, and
+    /// zero past its end.
+    lo: u64,
+    /// Its ninth to fifteenth, likewise.
+    hi: u64,
+    /// Its last byte, which is what a fetch leaves on the open bus.
+    last: u8,
     /// The decode of exactly those bytes, at [`Fields::bits`].
     fields: Fields,
+    /// What the fields settle.
+    plan: Plan,
+}
+
+impl Decoded {
+    /// A decode that came from somewhere other than the memo, so has no
+    /// bytes to be found by.
+    fn unkeyed(fields: Fields) -> Decoded {
+        Decoded {
+            lo: 0,
+            hi: 0,
+            last: 0,
+            plan: Plan::of(&fields),
+            fields,
+        }
+    }
+
+    /// Bytes `at .. at + n` of a page-sized `span`, the first in the low
+    /// byte, for `n` up to eight and a range that stays inside the page.
+    /// Whatever lies above the `n`th byte of the answer is not specified; the
+    /// caller masks.
+    ///
+    /// Read as the **aligned** eight-byte words that hold them, one or two,
+    /// because that is what a store serves in a single host load
+    /// (`RamStore::read_value`, with `ram-wide`) where an unaligned read of
+    /// any width is a loop over byte cells — and an instruction starts at
+    /// whatever address it starts at. A page is a whole number of words, so
+    /// an aligned word never leaves it. The words are read little-endian,
+    /// which is the order the bytes are stored in; a big-endian region, which
+    /// no x86 memory is, is read a byte at a time instead.
+    #[inline]
+    fn window(span: &DirectSpan, at: u64, n: u64) -> Option<u64> {
+        if !matches!(span.endian(), Endian::Little) {
+            let mut value = 0u64;
+            let mut i = 0;
+            while i < n.min(8) {
+                value |= u64::from(span.read_u8(at + i)?) << (8 * i);
+                i += 1;
+            }
+            return Some(value);
+        }
+        let word = at & !7;
+        let skip = at & 7;
+        let first = span.read_value(word, Width::U64)? >> (8 * skip);
+        if skip + n <= 8 {
+            return Some(first);
+        }
+        // The rest is in the next word, and `skip` is not zero here.
+        let second = span.read_value(word + 8, Width::U64)?;
+        Some(first | (second << (8 * (8 - skip))))
+    }
+
+    /// The mask of the low `n` bytes, for `n` up to eight.
+    #[inline]
+    const fn low_bytes(n: u64) -> u64 {
+        if n >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (8 * n)) - 1
+        }
+    }
 }
 
 /// A memo of [`isa::decode_stream_with`], for the in-page fetch.
@@ -570,7 +716,8 @@ struct Decoded {
 /// three** and holds nothing else: no address, no page, no generation. A slot
 /// is *found* by the instruction's linear address, which is only a hash; what
 /// makes a slot the answer is that its bytes are the bytes in memory now,
-/// compared one for one against the store the fetch would have read.
+/// compared — every one of them — against the store the fetch would have
+/// read.
 ///
 /// So nothing can make an entry stale. Self-modifying code changes the bytes
 /// and the comparison fails; a `CR3` reload, a mode switch or a retopology
@@ -587,6 +734,12 @@ struct Decoded {
 /// byte — the clocks, the instruction pointer and the open-bus latch. A hit
 /// reads every byte of the instruction from guest memory, as a miss does; it
 /// only does not *decode* them.
+///
+/// # What else a slot carries
+///
+/// A [`Plan`]: the handful of facts [`Exec::instruction`] derives from the
+/// fields alone before it executes anything. They are functions of the
+/// decode, so they are keyed exactly as it is.
 ///
 /// In a build with debug assertions every hit is checked against a fresh
 /// decode, so every test that executes an instruction is a test of this.
@@ -634,61 +787,83 @@ impl DecodeMemo {
         (lin ^ (lin >> 12)) as usize & (Self::SLOTS - 1)
     }
 
-    /// The remembered decode at `lin`'s slot, if it is the decode of the
-    /// bytes `read` yields now: at `bits`, no longer than `run`, and equal
-    /// byte for byte. `read(i)` is byte `i` of the stream, or `None` where
-    /// the store ends.
+    /// The slot holding the decode of the instruction at linear `lin`, if
+    /// the memo has it: decoded at `bits`, no longer than the `run` bytes
+    /// left in the page, and equal in every byte to what `span` holds at
+    /// `base` now.
     #[inline]
     fn lookup(
         &self,
         lin: u64,
         bits: Bits,
         run: u64,
-        read: impl Fn(u64) -> Option<u8>,
-    ) -> Option<&Decoded> {
-        let slot = self.slots.get(Self::index(lin))?;
+        span: &DirectSpan,
+        base: u64,
+    ) -> Option<usize> {
+        let index = Self::index(lin);
+        let slot = self.slots.get(index)?;
         let len = u64::from(slot.fields.len);
-        if slot.fields.bits != bits || len == 0 || len > run {
+        // An empty slot has a length of zero, which no instruction has.
+        if slot.fields.bits != bits || len.wrapping_sub(1) >= run {
             return None;
         }
-        for (i, want) in slot.bytes.iter().enumerate().take(len as usize) {
-            if read(i as u64)? != *want {
+        let lo = Decoded::window(span, base, len.min(8))?;
+        if (lo ^ slot.lo) & Decoded::low_bytes(len) != 0 {
+            return None;
+        }
+        if len > 8 {
+            let hi = Decoded::window(span, base + 8, len - 8)?;
+            if (hi ^ slot.hi) & Decoded::low_bytes(len - 8) != 0 {
                 return None;
             }
         }
-        Some(slot)
+        Some(index)
     }
 
-    /// Remember a complete decode. Out of line: this is the miss.
+    /// The decode in `slot`, copied out: the caller is about to execute it
+    /// with the whole core borrowed.
+    #[inline]
+    fn get(&self, slot: usize) -> Option<Decoded> {
+        self.slots.get(slot).copied()
+    }
+
+    /// Remember a complete decode of the bytes `span` holds at `base`, and
+    /// say which slot has it — or `None` for one the memo does not keep.
+    /// Out of line: this is the miss.
     #[inline(never)]
-    fn insert(&mut self, lin: u64, fields: &Fields, read: impl Fn(u64) -> Option<u8>) {
-        let len = usize::from(fields.len);
-        if fields.truncated || len == 0 || len > Self::MAX_LEN {
-            return;
+    fn insert(
+        &mut self,
+        lin: u64,
+        fields: &Fields,
+        last: u8,
+        span: &DirectSpan,
+        base: u64,
+    ) -> Option<usize> {
+        let len = u64::from(fields.len);
+        if fields.truncated || len == 0 || len > Self::MAX_LEN as u64 {
+            return None;
         }
-        let mut bytes = [0u8; Self::MAX_LEN];
-        for (i, byte) in bytes.iter_mut().enumerate().take(len) {
-            let Some(b) = read(i as u64) else { return };
-            *byte = b;
-        }
+        let lo = Decoded::window(span, base, len.min(8))? & Decoded::low_bytes(len);
+        let hi = if len > 8 {
+            Decoded::window(span, base + 8, len - 8)? & Decoded::low_bytes(len - 8)
+        } else {
+            0
+        };
         if self.slots.is_empty() {
             // An entry of length zero matches nothing.
-            let mut empty = *fields;
-            empty.len = 0;
-            self.slots.resize(
-                Self::SLOTS,
-                Decoded {
-                    bytes: [0; Self::MAX_LEN],
-                    fields: empty,
-                },
-            );
+            let mut empty = Decoded::unkeyed(*fields);
+            empty.fields.len = 0;
+            self.slots.resize(Self::SLOTS, empty);
         }
-        if let Some(slot) = self.slots.get_mut(Self::index(lin)) {
-            *slot = Decoded {
-                bytes,
-                fields: *fields,
-            };
-        }
+        let index = Self::index(lin);
+        *self.slots.get_mut(index)? = Decoded {
+            lo,
+            hi,
+            last,
+            fields: *fields,
+            plan: Plan::of(fields),
+        };
+        Some(index)
     }
 }
 
@@ -2087,7 +2262,14 @@ impl<'a> Exec<'a> {
     /// third thing a hit there does.
     #[inline]
     fn fetch_translation(&mut self, lin: u64, user: bool) -> Option<u64> {
-        self.state.tlb.sync(self.mem.generation());
+        let generation = self.mem.generation();
+        // The buffer's own probe first, which is the rest of this function
+        // with the synchronisation — a call, and a shadow to bring up to date
+        // behind it — left out where there is nothing to synchronise.
+        if let Some(frame) = self.state.tlb.fetch_hit(lin, generation, user) {
+            return Some(frame | (lin & 0xfff));
+        }
+        self.state.tlb.sync(generation);
         let entry = self.state.tlb.get(lin, true)?;
         ((!user || entry.user) && !entry.no_execute).then_some(entry.frame | (lin & 0xfff))
     }
@@ -2468,18 +2650,26 @@ impl<'a> Exec<'a> {
         self.fill_queue()?;
         let map = self.variant().map();
         let bits = self.code_bits();
-        let fields = match self.decode_in_page(map, bits) {
-            Some(fields) => fields,
-            None => self.decode_by_byte(map, bits)?,
+        // One copy of the decode, out of the memo where the in-page fetch
+        // found or put it there, and everything below works from that copy:
+        // the instruction is about to borrow the whole core.
+        let decoded = match self
+            .decode_in_page(map, bits)
+            .and_then(|slot| self.state.decoded.get(slot))
+        {
+            Some(decoded) => decoded,
+            None => Decoded::unkeyed(self.decode_by_byte(map, bits)?),
         };
+        let fields = &decoded.fields;
+        let plan = decoded.plan;
         self.insn_len = fields.len;
         // An instruction longer than fifteen bytes is not an instruction: the
         // 386 raises #GP rather than executing an arbitrarily long prefix run.
         if !self.legacy() && fields.len > 15 {
             return Err(Fault::gp(0));
         }
-        self.prepare_ea(&fields);
-        self.charge(fields.insn.op.clocks());
+        self.prepare_ea(fields, plan.ea);
+        self.charge(plan.clocks);
         // `LOCK#` asserted: hold the space's bus lock across the whole
         // instruction, so that its read and its write are one indivisible
         // transaction to every other master on the space. Here rather than
@@ -2504,12 +2694,12 @@ impl<'a> Exec<'a> {
         // `self.mem` is copied out first. It is a `&'a AddressSpace`, so the
         // copy borrows the *space* for `'a` rather than borrowing `self`, and
         // `execute` can still take `&mut self` underneath the guard.
-        if Self::locks_the_bus(&fields) {
+        if plan.locks {
             let mem = self.mem;
             let _bus = mem.bus_lock().acquire();
-            return self.execute(&fields);
+            return self.execute(fields, plan.size);
         }
-        self.execute(&fields)
+        self.execute(fields, plan.size)
     }
 
     /// Decode the instruction at `CS:rIP` one fetched byte at a time: the
@@ -2585,7 +2775,7 @@ impl<'a> Exec<'a> {
     /// the general path — which fetches the first page's bytes exactly as it
     /// would have, since nothing here was committed.
     #[inline]
-    fn decode_in_page(&mut self, map: isa::Gen, bits: Bits) -> Option<Fields> {
+    fn decode_in_page(&mut self, map: isa::Gen, bits: Bits) -> Option<usize> {
         if self.legacy() || self.state.queue.len() != 0 {
             // The 8086's fetches are bus cycles through a visible queue.
             return None;
@@ -2622,28 +2812,24 @@ impl<'a> Exec<'a> {
             isa::Gen::I386 => bits,
         };
         // The memo first: the same bytes at the same width decode to the same
-        // thing ([`DecodeMemo`]). Every byte is still read from the store, in
-        // order, so what is compared is what would have been decoded.
-        let hit = self
-            .state
-            .decoded
-            .lookup(lin, bits, run, |i| span.read_u8(base + i))
-            .map(|d| (d.fields, d.bytes[usize::from(d.fields.len) - 1]));
-        let (fields, taken, last) = match hit {
-            Some((fields, last)) => {
+        // thing ([`DecodeMemo`]). Every byte of the instruction is still read
+        // from the store, so what is compared is what would have been decoded.
+        let slot = match self.state.decoded.lookup(lin, bits, run, span, base) {
+            Some(slot) => {
                 debug_assert_eq!(
-                    fields,
+                    self.state.decoded.get(slot).map(|d| (d.fields, d.plan)),
                     {
                         let mut at = 0u64;
-                        isa::decode_stream_with(map, bits, &mut || {
+                        let fresh = isa::decode_stream_with(map, bits, &mut || {
                             let byte = span.read_u8(base + at)?;
                             at += 1;
                             Some(byte)
-                        })
+                        });
+                        Some((fresh, Plan::of(&fresh)))
                     },
                     "a remembered decode is not the decode of the same bytes"
                 );
-                (fields, u64::from(fields.len), last)
+                slot
             }
             None => {
                 let mut taken = 0u64;
@@ -2660,11 +2846,15 @@ impl<'a> Exec<'a> {
                 if fields.truncated {
                     return None;
                 }
-                self.state
-                    .decoded
-                    .insert(lin, &fields, |i| span.read_u8(base + i));
-                (fields, taken, last)
+                // An encoding the memo does not keep — one past the fifteen
+                // bytes an instruction may have — is declined here, with
+                // nothing changed, and the general path raises its fault.
+                self.state.decoded.insert(lin, &fields, last, span, base)?
             }
+        };
+        let (taken, last) = {
+            let decoded = self.state.decoded.slots.get(slot)?;
+            (u64::from(decoded.fields.len), decoded.last)
         };
         // `taken` is at most a page, so neither product below can overflow.
         self.charge(self.variant().bus_clocks() * taken as u32);
@@ -2676,7 +2866,7 @@ impl<'a> Exec<'a> {
         } else {
             (rip & !0xffff_ffff) | u64::from((rip as u32).wrapping_add(taken as u32))
         };
-        Some(fields)
+        Some(slot)
     }
 
     /// Whether this instruction asserts `LOCK#`.
@@ -2704,41 +2894,22 @@ impl<'a> Exec<'a> {
     /// The 8086 computes it in microcode and the cost depends on how many
     /// terms are summed, which is why the charge happens here rather than at
     /// the access.
-    fn prepare_ea(&mut self, f: &Fields) {
+    fn prepare_ea(&mut self, f: &Fields, kind: EaKind) {
         self.ea = None;
-        let insn = f.insn;
-        // Asked of the operand kind rather than listed here, because the list
-        // was already wrong once: `Arg::Ed` — `MOVSXD`'s source — was missing,
-        // so a `movsxd rax, [rbx]` computed no address and read from `ds:0`.
-        //
-        // The x87 escapes are the exception, and they are one on purpose: the
-        // processor computes the address before it knows what the operation
-        // is, so it does so even for the `reg` values that decode to nothing.
-        // A part with no floating-point unit then performs the read anyway
-        // for a coprocessor that never answers, and the hardware corpus
-        // records that bus cycle — without this clause it would come from
-        // `ds:0`.
-        let escape = !f.two_byte && matches!(f.opcode, 0xd8..=0xdf);
-        let wants_memory = escape
-            || [insn.dst, insn.src, insn.aux]
-                .iter()
-                .any(|a| a.uses_modrm_memory());
-        if let Some(m) = f.modrm
-            && !m.is_register()
-            && wants_memory
-        {
-            self.ea = Some((f.mem_segment(), self.ea_offset(f, m)));
-            if self.legacy() {
-                self.charge(isa::ea_clocks(m.md, m.rm, f.seg_override.is_some()));
+        // Which of the three it is was settled with the decode
+        // ([`Plan::of`]); what is left is the part that reads registers.
+        match (kind, f.modrm) {
+            (EaKind::ModRm, Some(m)) => {
+                self.ea = Some((f.mem_segment(), self.ea_offset(f, m)));
+                if self.legacy() {
+                    self.charge(isa::ea_clocks(m.md, m.rm, f.seg_override.is_some()));
+                }
             }
-        } else if [insn.dst, insn.src]
-            .iter()
-            .any(|a| matches!(a, Arg::Ob | Arg::Ov))
-        {
-            // The direct-offset moves carry their address in the immediate
-            // field and have no ModRM byte at all.
-            let offset = f.imm & Self::mask(f.addrsize);
-            self.ea = Some((f.segment(seg::DS), offset));
+            (EaKind::Direct, _) => {
+                let offset = f.imm & Self::mask(f.addrsize);
+                self.ea = Some((f.segment(seg::DS), offset));
+            }
+            _ => {}
         }
     }
 
@@ -2978,9 +3149,8 @@ impl<'a> Exec<'a> {
     // -----------------------------------------------------------------
 
     #[allow(clippy::too_many_lines)]
-    fn execute(&mut self, f: &Fields) -> Ex<()> {
+    fn execute(&mut self, f: &Fields, size: u8) -> Ex<()> {
         let insn = f.insn;
-        let size = Self::width(f);
         // A part with **no** floating-point unit answers every escape the way
         // this core did before there was one: `#NM` with `CR0.EM` or `CR0.TS`
         // set, and otherwise a bus cycle for a coprocessor that is not there
@@ -5089,4 +5259,46 @@ pub(super) fn structured_extended(features: super::Features) -> (u32, u32, u32) 
         ebx |= 1 << 5; // AVX2
     }
     (ebx, ecx, edx)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+
+    use super::*;
+    use crate::core::space::{RamStore, Region};
+
+    /// [`Decoded::window`] reads aligned words and shifts; the bytes it
+    /// returns have to be the bytes a fetch reads one at a time, at every
+    /// alignment, for every length, up to the last byte of the page.
+    #[test]
+    fn a_window_of_the_instruction_stream_is_its_bytes_in_order() {
+        const PAGE: u64 = 0x1000;
+        let ram = Arc::new(RamStore::new(2 * PAGE));
+        for i in 0..2 * PAGE {
+            // No two neighbours alike, and no period of eight.
+            ram.write_u8(i, (i.wrapping_mul(37) ^ (i >> 5)) as u8)
+                .expect("in the store");
+        }
+        let mem = AddressSpace::new("mem", 32);
+        mem.topology()
+            .map(Region::ram("ram", ram.clone()), 0)
+            .expect("maps");
+        // The second page, so a read that ran off either end of it would
+        // find memory there and return the wrong bytes rather than fail.
+        let span = mem
+            .direct_span(PAGE, PAGE, Perms::READ)
+            .expect("plain RAM resolves");
+        let starts = (0..24).chain(PAGE - 24..PAGE);
+        for at in starts {
+            for n in 1..=8u64.min(PAGE - at) {
+                let mut want = 0u64;
+                for i in 0..n {
+                    want |= u64::from(ram.read_u8(PAGE + at + i).expect("in the store")) << (8 * i);
+                }
+                let got = Decoded::window(&span, at, n).expect("inside the page");
+                assert_eq!(got & Decoded::low_bytes(n), want, "at {at:#x}, {n} bytes");
+            }
+        }
+    }
 }

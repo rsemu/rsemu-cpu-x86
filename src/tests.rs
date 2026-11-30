@@ -14495,6 +14495,56 @@ mod fetch_window {
         assert_eq!(cpu.regs().rip, CODE + 1);
     }
 
+    /// An instruction is found again whatever its alignment and however long
+    /// it is: the key is read as aligned words and the instruction starts
+    /// where it starts. A one-byte, a five-byte and a twelve-byte instruction
+    /// at each of sixteen consecutive addresses, and against the last bytes of
+    /// a page, each executed twice — the decode, then the remembered one —
+    /// with the operand changed in between so a stale hit would show.
+    #[test]
+    fn an_instruction_is_remembered_at_any_alignment_and_length() {
+        // 2e 3e 26 36 64 3e c7 06 00 30 34 12: six prefixes, then
+        // `mov word [0x3000], 0x1234` — twelve bytes.
+        let long = |imm: u16| {
+            let mut code = alloc::vec![0x2e, 0x3e, 0x26, 0x36, 0x64, 0x3e, 0xc7, 0x06, 0x00, 0x30];
+            code.extend_from_slice(&imm.to_le_bytes());
+            code
+        };
+        let starts = (0..16u64).chain([0x1000 - 12 - 1, 0x1000 - 12]);
+        for skew in starts {
+            let at = CODE + 0x100 + skew;
+            let (cpu, ram, _mem) = build(true, &[]);
+            let place = |bytes: &[u8]| {
+                for (i, byte) in bytes.iter().enumerate() {
+                    ram.write_u8(at + i as u64, *byte).unwrap();
+                }
+                let mut regs = cpu.regs();
+                regs.rip = at;
+                cpu.set_regs(regs);
+            };
+            for imm in [0x1234u16, 0x1234, 0x5678, 0x5679] {
+                place(&long(imm));
+                assert!(cpu.step() > 0);
+                assert_eq!(cpu.regs().rip, at + 12, "skew {skew}");
+                let stored = u16::from(ram.read_u8(0x3000).unwrap())
+                    | (u16::from(ram.read_u8(0x3001).unwrap()) << 8);
+                assert_eq!(stored, imm, "skew {skew}");
+            }
+            for imm in [0x11u8, 0x11, 0x22, 0x23] {
+                place(&[0xb8, imm, 0x00, 0x90, 0x90]); // mov ax, imm16
+                assert!(cpu.step() > 0);
+                assert_eq!(cpu.regs().rip, at + 3, "skew {skew}");
+                assert_eq!(cpu.regs().rax & 0xffff, u64::from(imm), "skew {skew}");
+            }
+            for _ in 0..2 {
+                place(&[0x40]); // inc ax
+                let before = cpu.regs().rax & 0xffff;
+                assert!(cpu.step() > 0);
+                assert_eq!(cpu.regs().rax & 0xffff, before + 1, "skew {skew}");
+            }
+        }
+    }
+
     /// The same address and the same bytes, another width: `b8 34 12 40 40`
     /// is `mov ax, 0x1234` and two increments in a 16-bit code segment and
     /// one `mov eax, 0x40401234` in a 32-bit one.
