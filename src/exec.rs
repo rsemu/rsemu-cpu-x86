@@ -585,6 +585,10 @@ struct Plan {
     ea: EaKind,
     /// Whether the instruction asserts `LOCK#` ([`Exec::locks_the_bus`]).
     locks: bool,
+    /// Whether [`Exec::execute`] can go straight to its integer dispatch:
+    /// the encoding is not an x87 escape opcode, not VEX, and not an x87, MMX
+    /// or SSE operation — the five families it routes elsewhere first.
+    integer: bool,
 }
 
 impl Plan {
@@ -623,6 +627,11 @@ impl Plan {
             clocks: insn.op.clocks(),
             ea,
             locks: Exec::locks_the_bus(f),
+            integer: !(escape
+                || f.is_vex()
+                || insn.op.is_x87()
+                || insn.is_mmx()
+                || insn.op.is_simd()),
         }
     }
 }
@@ -2779,9 +2788,9 @@ impl<'a> Exec<'a> {
         if plan.locks {
             let mem = self.mem;
             let _bus = mem.bus_lock().acquire();
-            return self.execute(fields, plan.size);
+            return self.execute(fields, plan);
         }
-        self.execute(fields, plan.size)
+        self.execute(fields, plan)
     }
 
     /// Decode the instruction at `CS:rIP` one fetched byte at a time: the
@@ -3230,8 +3239,25 @@ impl<'a> Exec<'a> {
     // Execution
     // -----------------------------------------------------------------
 
-    #[allow(clippy::too_many_lines)]
-    fn execute(&mut self, f: &Fields, size: u8) -> Ex<()> {
+    #[inline]
+    fn execute(&mut self, f: &Fields, plan: Plan) -> Ex<()> {
+        let size = plan.size;
+        if !plan.integer {
+            return self.execute_extension(f, size);
+        }
+        self.execute_integer(f, size)
+    }
+
+    /// The five families that are dispatched ahead of the integer match.
+    ///
+    /// Reached only for an encoding [`Plan::of`] says is one of them, which
+    /// it decides from the same five tests made here — so an encoding that is
+    /// none of them never pays for asking, and one that falls through all
+    /// five here (an escape opcode on a part that *has* a floating-point
+    /// unit, whose row is not an x87 operation) carries on into the integer
+    /// match exactly as it did.
+    #[inline(never)]
+    fn execute_extension(&mut self, f: &Fields, size: u8) -> Ex<()> {
         let insn = f.insn;
         // A part with **no** floating-point unit answers every escape the way
         // this core did before there was one: `#NM` with `CR0.EM` or `CR0.TS`
@@ -3273,6 +3299,14 @@ impl<'a> Exec<'a> {
         if insn.op.is_simd() {
             return self.sse_instruction(f);
         }
+        self.execute_integer(f, size)
+    }
+
+    /// The integer instruction set, and everything else that is not one of
+    /// [`Exec::execute_extension`]'s five families.
+    #[allow(clippy::too_many_lines)]
+    fn execute_integer(&mut self, f: &Fields, size: u8) -> Ex<()> {
+        let insn = f.insn;
         match insn.op {
             Op::UD => return Err(Fault::bare(VEC_UD)),
             Op::ADD | Op::ADC | Op::SUB | Op::SBB | Op::CMP | Op::AND | Op::OR | Op::XOR => {
