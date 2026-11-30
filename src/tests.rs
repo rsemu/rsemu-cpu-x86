@@ -14142,6 +14142,119 @@ mod fetch_window {
         );
         assert!(!cpu.session.lock().state.fetch.is_direct());
     }
+
+    // ---- The decode memo (`exec::DecodeMemo`) ----------------------------
+    //
+    // The memo is keyed on an instruction's bytes and the width they are
+    // decoded at, and found by its linear address. Each test below changes one
+    // of the three under a remembered entry and expects the other decode.
+
+    /// The same address, other bytes: an instruction replaced by a longer one
+    /// with the same first byte, then by a shorter one, is decoded afresh
+    /// each time — the comparison is of every byte, not of the opcode.
+    #[test]
+    fn a_remembered_decode_is_not_served_to_other_bytes_at_its_address() {
+        // mov ax, 0x1111 ; hlt
+        let (cpu, ram, _mem) = build(true, &[0xb8, 0x11, 0x11, 0xf4]);
+        assert!(cpu.step() > 0);
+        assert_eq!(cpu.regs().rax & 0xffff, 0x1111);
+        assert_eq!(cpu.regs().rip, CODE + 3);
+
+        // The immediate alone: same opcode, same length.
+        ram.write_u8(CODE + 2, 0x22).unwrap();
+        aim(&cpu);
+        assert!(cpu.step() > 0);
+        assert_eq!(cpu.regs().rax & 0xffff, 0x2211);
+
+        // A prefix in front: `66 b8 imm32` is five bytes more of instruction
+        // behind the same address.
+        for (i, byte) in [0x66, 0xb8, 0x78, 0x56, 0x34, 0x12, 0xf4]
+            .iter()
+            .enumerate()
+        {
+            ram.write_u8(CODE + i as u64, *byte).unwrap();
+        }
+        aim(&cpu);
+        assert!(cpu.step() > 0);
+        assert_eq!(cpu.regs().rax & 0xffff_ffff, 0x1234_5678);
+        assert_eq!(cpu.regs().rip, CODE + 6);
+
+        // And one byte where six were.
+        ram.write_u8(CODE, 0x40).unwrap(); // inc ax
+        aim(&cpu);
+        assert!(cpu.step() > 0);
+        assert_eq!(cpu.regs().rax & 0xffff, 0x5679);
+        assert_eq!(cpu.regs().rip, CODE + 1);
+    }
+
+    /// The same address and the same bytes, another width: `b8 34 12 40 40`
+    /// is `mov ax, 0x1234` and two increments in a 16-bit code segment and
+    /// one `mov eax, 0x40401234` in a 32-bit one.
+    #[test]
+    fn a_remembered_decode_is_not_served_to_a_code_segment_of_another_width() {
+        let pc = pc386();
+        pc.write(at::CODE0, &[0xb8, 0x34, 0x12, 0x40, 0x40, 0xf4]);
+        pc.start_real(0, at::CODE0 as u32);
+        assert!(pc.cpu.step() > 0);
+        assert_eq!(pc.regs().rax & 0xffff_ffff, 0x1234);
+        assert_eq!(pc.regs().rip, at::CODE0 + 3);
+
+        pc.start_protected();
+        assert!(pc.cpu.step() > 0);
+        assert_eq!(pc.regs().rax, 0x4040_1234);
+        assert_eq!(pc.regs().rip, at::CODE0 + 5);
+
+        // And back, with the 32-bit entry now the one remembered.
+        let mut sys = pc.cpu.sys();
+        sys.cr0 &= !cr0::PE;
+        sys.segs[usize::from(isa::seg::CS)] = Sys::reset().segs[usize::from(isa::seg::CS)];
+        sys.segs[usize::from(isa::seg::CS)].base = 0;
+        pc.cpu.set_sys(sys);
+        let mut regs = pc.regs();
+        regs.rax = 0;
+        pc.cpu.set_regs(regs);
+        pc.start_real(0, at::CODE0 as u32);
+        assert!(pc.cpu.step() > 0);
+        assert_eq!(pc.regs().rax & 0xffff_ffff, 0x1234);
+        assert_eq!(pc.regs().rip, at::CODE0 + 3);
+    }
+
+    /// The same bytes at another address are one decode and two slots, and a
+    /// slot found by address whose bytes are another instruction's is a miss:
+    /// two different instructions placed 4 KiB + 3 apart share a slot (the
+    /// index folds the page number onto the offset) and each still executes
+    /// as itself, alternately.
+    #[test]
+    fn two_instructions_that_share_a_slot_each_decode_as_themselves() {
+        let (cpu, ram, _mem) = build(true, &[0x40, 0xf4]); // inc ax
+        let other = CODE + 0x1003;
+        assert_eq!(
+            super::super::exec::DecodeMemo::index(CODE),
+            super::super::exec::DecodeMemo::index(other),
+            "the two addresses were chosen to collide"
+        );
+        ram.write_u8(other, 0x48).unwrap(); // dec ax
+        for round in 0..4u64 {
+            aim(&cpu);
+            assert!(cpu.step() > 0);
+            assert_eq!(cpu.regs().rax & 0xffff, 1, "round {round}");
+            let mut regs = cpu.regs();
+            regs.rip = other;
+            cpu.set_regs(regs);
+            assert!(cpu.step() > 0);
+            assert_eq!(cpu.regs().rax & 0xffff, 0, "round {round}");
+        }
+    }
+
+    /// A snapshot carries no memo: cloning the state yields an empty one.
+    #[test]
+    fn a_cloned_state_carries_no_remembered_decodes() {
+        let (cpu, _ram, _mem) = build(true, &[0x40, 0xf4]);
+        assert!(cpu.step() > 0);
+        let session = cpu.session.lock();
+        assert!(!session.state.decoded.is_empty());
+        assert!(session.state.clone().decoded.is_empty());
+    }
 }
 
 /// AVX, in its own file: `tests/avx.rs`.

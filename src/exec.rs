@@ -397,6 +397,9 @@ pub(super) struct State {
     /// Where the instruction stream was last fetched from. Derived state:
     /// never serialized.
     pub fetch: FetchWindow,
+    /// Instructions this core has decoded lately, keyed on their own bytes.
+    /// Derived state: never serialized, and a clone of it is empty.
+    pub decoded: DecodeMemo,
     /// The pages of plain memory this core has read lately, resolved to their
     /// stores: every operand load and every page-table entry of a walk comes
     /// through [`Exec::bus_read`], and most of them land in a handful of
@@ -538,6 +541,152 @@ impl FetchWindow {
     }
 }
 
+/// One remembered decode: the bytes of an instruction and what
+/// [`isa::decode_stream_with`] made of them.
+#[derive(Debug, Clone, Copy)]
+struct Decoded {
+    /// The instruction's bytes, in stream order. Only the first
+    /// [`Fields::len`] of them mean anything.
+    bytes: [u8; DecodeMemo::MAX_LEN],
+    /// The decode of exactly those bytes, at [`Fields::bits`].
+    fields: Fields,
+}
+
+/// A memo of [`isa::decode_stream_with`], for the in-page fetch.
+///
+/// # Why it needs no invalidation
+///
+/// Decoding is a pure function of three things: the opcode map, the code
+/// segment's width, and the instruction's bytes. It reads the stream one byte
+/// at a time and what it has read so far decides whether it reads another, so
+/// if the first `n` bytes at `rIP` are the `n` bytes of an instruction it
+/// decoded before — under the same map and width — it reads those `n` and
+/// stops, and returns what it returned then. The memo is **keyed on all
+/// three** and holds nothing else: no address, no page, no generation. A slot
+/// is *found* by the instruction's linear address, which is only a hash; what
+/// makes a slot the answer is that its bytes are the bytes in memory now,
+/// compared one for one against the store the fetch would have read.
+///
+/// So nothing can make an entry stale. Self-modifying code changes the bytes
+/// and the comparison fails; a `CR3` reload, a mode switch or a retopology
+/// puts other bytes at the address and the comparison fails; a far jump into
+/// a segment of another width changes the width, which is compared. The map
+/// is a property of the part and the in-page fetch is only reached on the 386
+/// map, so it is constant for a core's life — and [`Fields::map`] is compared
+/// anyway.
+///
+/// # What it does not skip
+///
+/// Anything [`Exec::decode_in_page`] does around the decode: the limit check,
+/// the fetch translation, the window, and — from the entry's length and last
+/// byte — the clocks, the instruction pointer and the open-bus latch. A hit
+/// reads every byte of the instruction from guest memory, as a miss does; it
+/// only does not *decode* them.
+///
+/// In a build with debug assertions every hit is checked against a fresh
+/// decode, so every test that executes an instruction is a test of this.
+///
+/// Derived state (`CLAUDE.md`, *Devices*): never serialized, and [`Clone`]
+/// yields an empty memo, as [`ReadCache`]'s does and for its reason.
+#[derive(Debug, Default)]
+pub(super) struct DecodeMemo {
+    /// Empty until the first decode, so constructing a core allocates
+    /// nothing — and an 8086, which never reaches the in-page fetch, never
+    /// allocates at all.
+    slots: Vec<Decoded>,
+}
+
+impl Clone for DecodeMemo {
+    fn clone(&self) -> DecodeMemo {
+        DecodeMemo::new()
+    }
+}
+
+impl DecodeMemo {
+    /// The longest instruction remembered: the architectural limit, past
+    /// which the 386 raises `#GP` rather than executing.
+    const MAX_LEN: usize = 15;
+
+    /// How many instructions are remembered. A power of two, because the
+    /// index is a mask.
+    const SLOTS: usize = 4096;
+
+    const fn new() -> DecodeMemo {
+        DecodeMemo { slots: Vec::new() }
+    }
+
+    /// Whether nothing is remembered, for the tests.
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Where an instruction at linear `lin` is looked for. A hash and nothing
+    /// more: the page number is folded onto the offset so that two pages of
+    /// code do not contend for the same slots byte for byte.
+    #[inline]
+    pub(super) const fn index(lin: u64) -> usize {
+        (lin ^ (lin >> 12)) as usize & (Self::SLOTS - 1)
+    }
+
+    /// The remembered decode at `lin`'s slot, if it is the decode of the
+    /// bytes `read` yields now: at `bits`, no longer than `run`, and equal
+    /// byte for byte. `read(i)` is byte `i` of the stream, or `None` where
+    /// the store ends.
+    #[inline]
+    fn lookup(
+        &self,
+        lin: u64,
+        bits: Bits,
+        run: u64,
+        read: impl Fn(u64) -> Option<u8>,
+    ) -> Option<&Decoded> {
+        let slot = self.slots.get(Self::index(lin))?;
+        let len = u64::from(slot.fields.len);
+        if slot.fields.bits != bits || len == 0 || len > run {
+            return None;
+        }
+        for (i, want) in slot.bytes.iter().enumerate().take(len as usize) {
+            if read(i as u64)? != *want {
+                return None;
+            }
+        }
+        Some(slot)
+    }
+
+    /// Remember a complete decode. Out of line: this is the miss.
+    #[inline(never)]
+    fn insert(&mut self, lin: u64, fields: &Fields, read: impl Fn(u64) -> Option<u8>) {
+        let len = usize::from(fields.len);
+        if fields.truncated || len == 0 || len > Self::MAX_LEN {
+            return;
+        }
+        let mut bytes = [0u8; Self::MAX_LEN];
+        for (i, byte) in bytes.iter_mut().enumerate().take(len) {
+            let Some(b) = read(i as u64) else { return };
+            *byte = b;
+        }
+        if self.slots.is_empty() {
+            // An entry of length zero matches nothing.
+            let mut empty = *fields;
+            empty.len = 0;
+            self.slots.resize(
+                Self::SLOTS,
+                Decoded {
+                    bytes: [0; Self::MAX_LEN],
+                    fields: empty,
+                },
+            );
+        }
+        if let Some(slot) = self.slots.get_mut(Self::index(lin)) {
+            *slot = Decoded {
+                bytes,
+                fields: *fields,
+            };
+        }
+    }
+}
+
 impl State {
     /// Drop everything resolved against the memory space, because the core is
     /// being attached to another one.
@@ -619,6 +768,7 @@ impl State {
             int_shadow: false,
             queue: Queue::new(variant),
             fetch: FetchWindow::new(),
+            decoded: DecodeMemo::new(),
             reads: ReadCache::new(),
             open_bus: 0,
             faults: 0,
@@ -2447,20 +2597,57 @@ impl<'a> Exec<'a> {
         let need = self.attrs.read_perm();
         let span = self.state.fetch.span_at(self.mem, masked, need)?;
         let base = masked & (FetchWindow::PAGE - 1);
-        let mut taken = 0u64;
-        let mut last = 0u8;
-        let fields = isa::decode_stream_with(map, bits, &mut || {
-            if taken >= run {
-                return None;
+        // The width the decoder will actually use, which is what the memo is
+        // keyed on: an 8086 map has one whatever it is asked for.
+        let bits = match map {
+            isa::Gen::I8086 => Bits::B16,
+            isa::Gen::I386 => bits,
+        };
+        // The memo first: the same bytes at the same width decode to the same
+        // thing ([`DecodeMemo`]). Every byte is still read from the store, in
+        // order, so what is compared is what would have been decoded.
+        let hit = self
+            .state
+            .decoded
+            .lookup(lin, bits, run, |i| span.read_u8(base + i))
+            .map(|d| (d.fields, d.bytes[usize::from(d.fields.len) - 1]));
+        let (fields, taken, last) = match hit {
+            Some((fields, last)) => {
+                debug_assert_eq!(
+                    fields,
+                    {
+                        let mut at = 0u64;
+                        isa::decode_stream_with(map, bits, &mut || {
+                            let byte = span.read_u8(base + at)?;
+                            at += 1;
+                            Some(byte)
+                        })
+                    },
+                    "a remembered decode is not the decode of the same bytes"
+                );
+                (fields, u64::from(fields.len), last)
             }
-            let byte = span.read_u8(base + taken)?;
-            taken += 1;
-            last = byte;
-            Some(byte)
-        });
-        if fields.truncated {
-            return None;
-        }
+            None => {
+                let mut taken = 0u64;
+                let mut last = 0u8;
+                let fields = isa::decode_stream_with(map, bits, &mut || {
+                    if taken >= run {
+                        return None;
+                    }
+                    let byte = span.read_u8(base + taken)?;
+                    taken += 1;
+                    last = byte;
+                    Some(byte)
+                });
+                if fields.truncated {
+                    return None;
+                }
+                self.state
+                    .decoded
+                    .insert(lin, &fields, |i| span.read_u8(base + i));
+                (fields, taken, last)
+            }
+        };
         // `taken` is at most a page, so neither product below can overflow.
         self.charge(self.variant().bus_clocks() * taken as u32);
         self.state.open_bus = last;
