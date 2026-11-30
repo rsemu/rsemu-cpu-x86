@@ -2381,7 +2381,18 @@ impl Lines {
     }
 
     /// Consume the NMI latch, reporting whether it was set.
+    ///
+    /// Loaded before it is swapped. The swap alone was a locked exchange on
+    /// every instruction boundary of every run, to clear a latch that is set a
+    /// handful of times in a machine's life; a load that finds it clear is the
+    /// same answer, and a latch set between the load and the next boundary is
+    /// taken at that boundary, which is where a swap that had just missed it
+    /// would have taken it too.
+    #[inline]
     pub(crate) fn take_nmi_pending(&self) -> bool {
+        if !self.nmi_latch.load(Ordering::Relaxed) {
+            return false;
+        }
         self.nmi_latch.swap(false, Ordering::AcqRel)
     }
 
@@ -2453,11 +2464,10 @@ impl Lines {
 
     /// Consume the latch, reporting whether an INIT sequence is owed.
     ///
-    /// Loaded before it is swapped, unlike the `NMI` latch beside it. Both are
-    /// read once per instruction, but this one is read by *every* processor on
-    /// a multiprocessor board and a read-modify-write takes the cache line
-    /// exclusively every time — which is a line two cores would then trade back
-    /// and forth for the whole of a run in which nothing happens.
+    /// Loaded before it is swapped. It is read once per instruction by *every*
+    /// processor on a multiprocessor board, and a read-modify-write takes the
+    /// cache line exclusively every time — which is a line two cores would then
+    /// trade back and forth for the whole of a run in which nothing happens.
     pub(crate) fn take_init_request(&self) -> bool {
         if !self.init_latch.load(Ordering::Relaxed) {
             return false;
