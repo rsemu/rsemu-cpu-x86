@@ -432,8 +432,8 @@ use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{self, AtomicBool, AtomicU32, LockRank, Ordering};
 use crate::core::value::Width;
 use crate::core::wire::{
-    FanIn, IntAck, IntAckCycle, IntAckHandlers, IntAckResponse, Level, LocalController, Resolve,
-    WireId, WireSink,
+    FanIn, IntAck, IntAckCycle, IntAckHandlers, IntAckResponse, Level, LocalController, Notice,
+    Resolve, WireId, WireSink,
 };
 
 use exec::{Exec, Position, State};
@@ -2223,14 +2223,29 @@ pub(crate) struct Lines {
     /// This core's own interrupt controller, if a machine wired one.
     ///
     /// Weak and behind a leaf lock, for the reason [`acks`](Lines::acks) is.
-    /// Asked once per instruction boundary — see [`has_intc`](Lines::has_intc)
-    /// for what keeps that free on a machine that has no such controller.
+    /// Asked at an instruction boundary — every one if the controller makes
+    /// no promise, and only when [`intc_notice`](Lines::intc_notice) is up if
+    /// it does. See [`has_intc`](Lines::has_intc) for what keeps that free on
+    /// a machine that has no such controller.
     intc: sync::Mutex<Option<Weak<dyn LocalController>>>,
     /// Whether [`intc`](Lines::intc) holds anything.
     ///
     /// The hot path's gate: one relaxed load per instruction on a machine with
     /// no local controller, rather than a lock acquisition per instruction.
     has_intc: AtomicBool,
+    /// Raised by [`intc`](Lines::intc) whenever what it would answer
+    /// [`LocalController::take_startup`] with may have changed — and so the
+    /// whole of what lets a core with a local APIC run a budget under one
+    /// lock: a clear notice is one load, where the ask it stands for is two
+    /// locks and a reference count.
+    ///
+    /// Derived, never serialized: [`Lines::restore_startup`] raises it, so the
+    /// first boundary after a load asks.
+    intc_notice: Arc<Notice>,
+    /// Whether the controller promised to raise it
+    /// ([`LocalController::watch`]). One that did not is asked at every
+    /// boundary, as every controller used to be.
+    intc_watched: AtomicBool,
     /// Events delivered into the guest, for the `exc` trace channel
     /// ([`Lines::count_event`]).
     ///
@@ -2266,6 +2281,8 @@ impl Default for Lines {
             startup: AtomicU32::new(NO_STARTUP),
             intc: sync::Mutex::new(None),
             has_intc: AtomicBool::new(false),
+            intc_notice: Arc::new(Notice::new()),
+            intc_watched: AtomicBool::new(false),
             exceptions: crate::core::trace::Exceptions::new(Lines::EVENT_CODES),
         }
     }
@@ -2533,6 +2550,9 @@ impl Lines {
         self.init_latch.store(latch, Ordering::Release);
         self.startup
             .store(page.map_or(NO_STARTUP, u32::from), Ordering::Release);
+        // `init_peer` is now what a snapshot said, not what this core's
+        // controller last answered, so the next boundary asks again.
+        self.intc_notice.raise();
     }
 
     /// Whether a machine wired a local interrupt controller to this core.
@@ -2542,8 +2562,31 @@ impl Lines {
 
     /// Adopt this core's own interrupt controller.
     fn attach_intc(&self, peer: Weak<dyn LocalController>) {
+        // Unwatched until the new controller says otherwise, and that is
+        // stored before the controller is: a boundary between the two asks,
+        // which is the safe side to be wrong on.
+        self.intc_watched.store(false, Ordering::Release);
+        let watched = peer
+            .upgrade()
+            .is_some_and(|intc| intc.watch(&self.intc_notice));
         *self.intc.lock() = Some(peer);
+        // Whatever the last controller answered was not this one's answer.
+        self.intc_notice.raise();
+        self.intc_watched.store(watched, Ordering::Release);
         self.has_intc.store(true, Ordering::Release);
+    }
+
+    /// Whether [`poll_intc`](Lines::poll_intc) has anything to do: there is a
+    /// controller, and either it never promised to say when its answer moves
+    /// or it has just said so.
+    ///
+    /// The question a run asks between two instructions to learn whether it
+    /// may go on holding the execution lock. Two loads on a board with a
+    /// local APIC, one on a board without.
+    #[inline]
+    pub(crate) fn intc_wants_poll(&self) -> bool {
+        self.has_intc.load(Ordering::Relaxed)
+            && (!self.intc_watched.load(Ordering::Relaxed) || self.intc_notice.is_raised())
     }
 
     /// This core's own interrupt controller, if a machine wired one.
@@ -2556,16 +2599,29 @@ impl Lines {
         }
         // Upgraded under the lock rather than from a clone of the `Weak`: the
         // upgrade is a reference count and calls nothing, and this runs once
-        // per guest instruction on every machine with a local APIC.
+        // per guest instruction for a controller that does not watch.
         self.intc.lock().as_ref().and_then(Weak::upgrade)
     }
 
     /// Ask this core's controller what it has, and fold it into the latches.
     ///
-    /// Called once per instruction boundary with **no execution lock held**:
+    /// Called at an instruction boundary with **no execution lock held**:
     /// the controller takes its own, and it is free to drive this core's `INTR`
     /// pin back while it does (§4.7's re-entrancy contract).
+    ///
+    /// A controller that [watches](LocalController::watch) is asked only when
+    /// its notice is up. The notice is taken **before** the ask, so a change
+    /// that lands during the ask raises it again and the next boundary asks
+    /// again ([`Notice`]); and skipping an ask the notice did not call for
+    /// changes nothing, because all an unchanged answer does here is store
+    /// `init_peer` the value it already holds.
     fn poll_intc(&self) {
+        if !self.has_intc.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.intc_watched.load(Ordering::Relaxed) && !self.intc_notice.take() {
+            return;
+        }
         let Some(intc) = self.intc() else { return };
         let signal = intc.take_startup();
         if signal.init {
@@ -3527,10 +3583,16 @@ impl X86 {
     ///   read; it is loaded before it is swapped, for the reason
     ///   [`Lines::take_init_request`] gives.
     /// * **The local controller** is asked with *no* lock held, which is what
-    ///   [`LocalController::take_startup`] is promised. So a core that has one
-    ///   wired still runs one instruction per acquisition and asks before
-    ///   each, exactly as before — it keeps the old cost for that reason and
-    ///   only for that one.
+    ///   [`LocalController::take_startup`] is promised, so it cannot be asked
+    ///   from inside the run. What can be read from inside it is the
+    ///   controller's [`Notice`]: one that is clear says an ask would repeat
+    ///   the last answer, and the run goes on; one that is up ends the run
+    ///   after the instruction that found it, and the caller's loop comes
+    ///   straight back in through the ask at the top of this function. That
+    ///   is the boundary the per-instruction ask was made at
+    ///   ([`Lines::intc_wants_poll`]). A controller that made no such promise
+    ///   ([`LocalController::watch`]) always wants asking, so its core still
+    ///   runs one instruction per acquisition, as every such core used to.
     /// * **The published position** is [`Position::origin`] plus what this
     ///   `Exec` has charged ([`Exec::publish_position`]), and one `Exec` over
     ///   the run accumulates the charge the origin used to be advanced by
@@ -3555,7 +3617,10 @@ impl X86 {
         // when no such controller is wired, which is every machine in the tree
         // but one with a local APIC.
         self.lines.poll_intc();
-        let polled = self.lines.has_local_controller();
+        // Read once, where it always was: a board with no local controller
+        // then pays one register test per instruction for the question below
+        // rather than a load.
+        let has_intc = self.lines.has_local_controller();
         let cfg = self.config();
         let mut session = self.session.lock();
         let Session {
@@ -3583,9 +3648,9 @@ impl X86 {
         // wrote before the next block runs, so a core that owns one is
         // stepped singly and drained after the step.
         #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
-        let single = polled || jit.is_some();
+        let single = jit.is_some();
         #[cfg(not(all(feature = "cpu-x86-lift", feature = "jit")))]
-        let single = polled;
+        let single = false;
         let mut exec = Exec::new(state, memory, io.as_deref(), &cfg, &self.lines)
             .with_position(position.as_ref())
             .with_host(host);
@@ -3600,6 +3665,15 @@ impl X86 {
             exec.step();
             let exit = exec.exit.take();
             if exit.is_some() || single || exec.used == before || exec.used >= remaining {
+                break exit;
+            }
+            // The controller has something, or cannot say that it has not:
+            // leave, so the next instruction is preceded by an ask made with
+            // this lock released. Read after the step and never before the
+            // first, which the ask above has just covered -- so a notice that
+            // went up during that ask costs one instruction's delay exactly
+            // as an INIT that arrived during it always did.
+            if has_intc && self.lines.intc_wants_poll() {
                 break exit;
             }
             exec.rearm();
