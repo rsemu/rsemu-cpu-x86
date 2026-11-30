@@ -581,6 +581,48 @@ impl Tlb {
         }
     }
 
+    /// The frame a **data** access to `linear` resolves to, if this buffer
+    /// can answer on its own — [`Exec::translate_access`]'s hit, and nothing
+    /// else of it.
+    ///
+    /// `None` is "ask `translate_access`", never a refusal: that function then
+    /// finds the same entry and decides, or finds none and walks. So each
+    /// condition here is one under which its hit branch would have returned
+    /// this frame and changed nothing:
+    ///
+    /// * **The buffer is current** for `generation`. A stale one has to be
+    ///   flushed first, and [`Tlb::sync`] is where that happens.
+    /// * **There is no shadow.** A hit refreshes the compiled path's shadow
+    ///   slot (`Exec::refresh_shadow`), which is a write this probe does not
+    ///   make. Only a translating engine attaches one.
+    /// * **The entry permits it without consulting `CR0.WP`**: a user access
+    ///   needs the `U/S` bit; a write needs the `R/W` bit — with it set,
+    ///   [`write_allowed`] is true whatever `WP` and the privilege are — and
+    ///   needs the dirty bit already set, because a first write owes the walk
+    ///   that sets it.
+    ///
+    /// The no-execute bit is not consulted, as it is not for a data access
+    /// there either.
+    #[inline]
+    #[must_use]
+    pub fn data_hit(&self, linear: u64, generation: u64, write: bool, user: bool) -> Option<u64> {
+        #[cfg(feature = "jit")]
+        if self.shadow.is_some() {
+            return None;
+        }
+        if self.generation != generation {
+            return None;
+        }
+        let page = linear >> 12;
+        let entry = if matches!(self.buffers, Buffers::Split) {
+            &self.data[(page as usize) % DTLB_ENTRIES]
+        } else {
+            &self.insn[(page as usize) % ITLB_ENTRIES]
+        };
+        let permitted = (!user || entry.user) && (!write || (entry.writable && entry.dirty));
+        (entry.page == page && permitted).then_some(entry.frame)
+    }
+
     /// Record a translation in the half `fetch` selects.
     pub fn insert(&mut self, entry: TlbEntry, fetch: bool) {
         if self.in_data(fetch) {
@@ -1092,7 +1134,29 @@ impl Exec<'_> {
 
     /// A data read or write — the common case, and the one every operand
     /// takes.
+    ///
+    /// Answered from [`Tlb::data_hit`] where the buffer can answer alone, so
+    /// that a hit is a probe inlined at the access and the walk — with the
+    /// control-register reads that assemble its inputs (`Sys::tables`), which
+    /// a hit never looks at — stays out of line behind it.
+    #[inline]
     pub(super) fn translate(&mut self, linear: u64, write: bool, user: bool) -> Ex<u64> {
+        if let Some(frame) = self
+            .state
+            .tlb
+            .data_hit(linear, self.mem.generation(), write, user)
+        {
+            // Under the probe's conditions the full path is its hit branch,
+            // which charges nothing and writes nothing, so asking it as well
+            // changes no state — and makes every data access of every debug
+            // test a comparison of the two.
+            debug_assert_eq!(
+                self.translate_access(linear, Access::data(write, user)),
+                Ok(frame | (linear & 0xfff)),
+                "the inlined data-TLB probe and the full path disagree"
+            );
+            return Ok(frame | (linear & 0xfff));
+        }
         self.translate_access(linear, Access::data(write, user))
     }
 

@@ -2982,6 +2982,232 @@ fn cmpxchg8b_faults_before_it_stores_and_stores_either_way() {
     );
 }
 
+/// `Tlb::data_hit` — the probe `Exec::translate` answers a data access from
+/// without entering `Exec::translate_access` — has to decline in every case
+/// where that function would have done more than hand back a cached frame.
+/// One test per condition, on a part with split buffers and on one with a
+/// single buffer, because which array a data access probes is part of what
+/// the probe decides.
+mod data_tlb {
+    use super::*;
+
+    /// The page the programs read and write, and a second frame to move it
+    /// to.
+    const PAGE: u64 = at::MARK;
+    const OTHER: u64 = at::MARK + 0x1000;
+    const PTE: u64 = at::PTAB + (PAGE >> 12) * 4;
+
+    /// The first 4 MiB identity-mapped, present, writable and user, with
+    /// `[PAGE]` holding `0x1111_1111` and `[OTHER]` `0x2222_2222`.
+    fn paged(variant: Variant, wp: bool) -> Pc {
+        let pc = Pc::new(variant);
+        pc.start_protected();
+        pc.write32(at::PDIR, at::PTAB | 0b111);
+        for page in 0..1024u64 {
+            pc.write32(at::PTAB + page * 4, (page << 12) | 0b111);
+        }
+        let mut sys = pc.cpu.sys();
+        sys.cr3 = at::PDIR;
+        sys.cr0 |= cr0::PG;
+        if wp {
+            sys.cr0 |= cr0::WP;
+        }
+        pc.cpu.set_sys(sys);
+        pc.idt(14, gate(0x08, 0x3100, sys_type::INT_GATE32, 0));
+        pc.write(0x3100, &[0xf4]);
+        pc.write32(PAGE, 0x1111_1111);
+        pc.write32(OTHER, 0x2222_2222);
+        pc
+    }
+
+    fn parts() -> [Variant; 2] {
+        [Variant::I80486, Variant::X86_64]
+    }
+
+    const ACCESSED: u64 = 0x20;
+    const DIRTY: u64 = 0x40;
+
+    /// A read caches the translation with the dirty bit clear, and the first
+    /// write through that entry still owes the walk that sets it — exactly
+    /// once.
+    #[test]
+    fn a_first_write_through_a_cached_read_translation_sets_the_dirty_bit() {
+        for variant in parts() {
+            let pc = paged(variant, false);
+            pc.write(
+                at::CODE0,
+                &[
+                    0xa1, 0x00, 0x70, 0x00, 0x00, // mov eax, [PAGE]
+                    0xa3, 0x00, 0x70, 0x00, 0x00, // mov [PAGE], eax
+                    0xa3, 0x04, 0x70, 0x00, 0x00, // mov [PAGE + 4], eax
+                    0xf4,
+                ],
+            );
+            pc.cpu.step();
+            assert_eq!(pc.read32(PTE) & (ACCESSED | DIRTY), ACCESSED, "{variant}");
+            let before = pc.cpu.cycles();
+            pc.cpu.step();
+            let first = pc.cpu.cycles() - before;
+            assert_eq!(
+                pc.read32(PTE) & (ACCESSED | DIRTY),
+                ACCESSED | DIRTY,
+                "{variant}"
+            );
+            // And the second write is the hit: no walk, so fewer clocks, and
+            // the entry is left alone even with its dirty bit cleared under
+            // the buffer, which is what software clearing it without an
+            // `INVLPG` gets.
+            pc.write32(PTE, pc.read32(PTE) & !DIRTY);
+            let before = pc.cpu.cycles();
+            pc.cpu.step();
+            assert!(pc.cpu.cycles() - before < first, "{variant}");
+            assert_eq!(pc.read32(PTE) & DIRTY, 0, "{variant}");
+            assert_eq!(pc.read32(PAGE + 4), 0x1111_1111, "{variant}");
+        }
+    }
+
+    /// A read-only page read through the buffer is still not writable from
+    /// ring 0 with `CR0.WP` set, and still is with it clear: the probe
+    /// declines an entry without the `R/W` bit and the full path decides.
+    #[test]
+    fn a_cached_read_only_translation_still_asks_write_protect() {
+        for variant in parts() {
+            for wp in [false, true] {
+                let pc = paged(variant, wp);
+                pc.write32(PTE, PAGE | 0b101);
+                pc.write(
+                    at::CODE0,
+                    &[
+                        0xa1, 0x00, 0x70, 0x00, 0x00, // mov eax, [PAGE]
+                        0xa3, 0x04, 0x70, 0x00, 0x00, // mov [PAGE + 4], eax
+                        0xf4,
+                    ],
+                );
+                pc.cpu.step();
+                pc.cpu.step();
+                let faulted = pc.regs().rip == 0x3100;
+                assert_eq!(faulted, wp, "{variant} with WP={wp}");
+                let stored = pc.read32(PAGE + 4) == 0x1111_1111;
+                assert_eq!(stored, !wp, "{variant} with WP={wp}");
+                if wp {
+                    // Present, a write, supervisor.
+                    assert_eq!(pc.read32(at::STACK0 - 16), 0b011, "{variant}");
+                }
+            }
+        }
+    }
+
+    /// A supervisor page whose translation ring 0 has just cached is still
+    /// refused to ring 3.
+    #[test]
+    fn a_translation_cached_by_ring_zero_is_not_served_to_ring_three() {
+        for variant in parts() {
+            let pc = paged(variant, false);
+            pc.write32(PTE, PAGE | 0b011);
+            pc.gdt(3, descriptor(0, 0xffff_ffff, rights::CODE32 | rights::DPL3));
+            pc.gdt(4, descriptor(0, 0xffff_ffff, rights::DATA32 | rights::DPL3));
+            pc.gdt(
+                5,
+                descriptor(
+                    at::TSS,
+                    0x67,
+                    ar::PRESENT | (u32::from(sys_type::TSS32_AVAIL) << 8),
+                ),
+            );
+            pc.write32(at::TSS + tss32::ESP0, at::STACK0);
+            pc.write32(at::TSS + tss32::SS0, 0x10);
+            pc.write(
+                at::CODE0,
+                &[
+                    0x8b, 0x0d, 0x00, 0x70, 0x00, 0x00, // mov ecx, [PAGE] -- ring 0
+                    0xb8, 0x28, 0x00, 0x00, 0x00, 0x0f, 0x00, 0xd8, // ltr 0x28
+                    0x6a, 0x23, 0x68, 0x00, 0xa0, 0x00, 0x00, 0x6a, 0x02, 0x6a, 0x1b, 0x68, 0x00,
+                    0x40, 0x00, 0x00, 0xcf, // iretd to ring 3 at CODE3
+                ],
+            );
+            // Ring 3: mov ax, 0x23 ; mov ds, ax -- the return to an outer
+            // ring nulled `DS` -- then mov ebx, [PAGE].
+            pc.write(
+                at::CODE3,
+                &[
+                    0x66, 0xb8, 0x23, 0x00, 0x8e, 0xd8, 0x8b, 0x1d, 0x00, 0x70, 0x00, 0x00, 0xf4,
+                ],
+            );
+            let mut steps = 0;
+            while pc.regs().cs != 0x1b {
+                pc.cpu.step();
+                steps += 1;
+                assert!(steps < 16, "{variant}: ring 3 was never reached");
+            }
+            assert_eq!(pc.regs().rcx, 0x1111_1111, "{variant}: ring 0 read it");
+            for _ in 0..3 {
+                pc.cpu.step();
+            }
+            assert_eq!(pc.regs().rip, 0x3100, "{variant}: ring 3 faulted");
+            assert_ne!(pc.regs().rbx, 0x1111_1111, "{variant}");
+            assert_eq!(pc.cpu.sys().cr2, PAGE, "{variant}");
+        }
+    }
+
+    /// The three things that retire a cached data translation — `INVLPG`, a
+    /// `CR3` reload and a change of the address-space topology — each reach
+    /// the entry the probe reads. The page is moved to another frame under
+    /// the buffer; a second read sees the old frame until one of them
+    /// happens, and the new one after.
+    #[test]
+    fn invlpg_a_cr3_reload_and_a_retopology_each_retire_a_cached_translation() {
+        enum Retire {
+            Nothing,
+            Invlpg,
+            Cr3,
+            Topology,
+        }
+        for variant in parts() {
+            for how in [
+                Retire::Nothing,
+                Retire::Invlpg,
+                Retire::Cr3,
+                Retire::Topology,
+            ] {
+                let pc = paged(variant, false);
+                let mut code = alloc::vec![0xa1, 0x00, 0x70, 0x00, 0x00]; // mov eax, [PAGE]
+                let extra: &[u8] = match how {
+                    Retire::Invlpg => &[0x0f, 0x01, 0x3d, 0x00, 0x70, 0x00, 0x00], // invlpg [PAGE]
+                    // mov ecx, cr3 ; mov cr3, ecx
+                    Retire::Cr3 => &[0x0f, 0x20, 0xd9, 0x0f, 0x22, 0xd9],
+                    Retire::Nothing | Retire::Topology => &[0x90],
+                };
+                code.extend_from_slice(extra);
+                code.extend_from_slice(&[0x8b, 0x1d, 0x00, 0x70, 0x00, 0x00, 0xf4]); // mov ebx, [PAGE]
+                pc.write(at::CODE0, &code);
+
+                pc.cpu.step();
+                assert_eq!(pc.regs().rax, 0x1111_1111, "{variant}");
+                pc.write32(PTE, OTHER | 0b111);
+                if matches!(how, Retire::Topology) {
+                    pc.cpu
+                        .space()
+                        .expect("a memory space")
+                        .topology()
+                        .map(
+                            Region::ram("later", Arc::new(RamStore::new(0x1000))),
+                            0x0080_0000,
+                        )
+                        .expect("free above the RAM");
+                }
+                let steps = pc.run(8);
+                assert!(steps < 8, "{variant}: the program halts");
+                let want = if matches!(how, Retire::Nothing) {
+                    0x1111_1111
+                } else {
+                    0x2222_2222
+                };
+                assert_eq!(pc.regs().rbx, want, "{variant}");
+            }
+        }
+    }
+}
+
 #[test]
 fn write_protect_decides_whether_ring_zero_obeys_a_read_only_page() {
     // A 386 has no `CR0.WP` at all and the kernel may write any present page;
