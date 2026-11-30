@@ -261,6 +261,7 @@ mod wired {
     use super::*;
     use crate::core::value::Width;
     use crate::core::wire::{Level, Wire, WireId, WireIdAllocator, WireSink, WireSource};
+    use crate::cpu::x86::Engine;
     use crate::dev::pc::apic::{ApicBus, LocalApic};
 
     /// Where the processor's own APIC is mapped, above the harness's RAM.
@@ -338,7 +339,26 @@ mod wired {
 
     impl Rig {
         fn new(watches: bool) -> Rig {
+            Rig::on(watches, Engine::Interp)
+        }
+
+        /// The same rig with its processor on a chosen engine.
+        fn on(watches: bool, engine: Engine) -> Rig {
             let pc = pc386();
+            // The harness builds an interpreted core; this one takes its
+            // place over the same two spaces.
+            let cpu = X86::new(
+                Config::default()
+                    .with_variant(Variant::I80486)
+                    .with_features(Variant::I80486.features()),
+            )
+            .with_engine(engine);
+            cpu.attach_space(pc.cpu.space().expect("a memory space"));
+            cpu.attach_io_space(pc.cpu.io_space().expect("an I/O space"));
+            let pc = Pc {
+                cpu: Arc::new(cpu),
+                ..pc
+            };
             let bus = Arc::new(ApicBus::new());
             let apic = LocalApic::with_bus(0, true, Arc::clone(&bus));
             let other = LocalApic::with_bus(1, false, Arc::clone(&bus));
@@ -636,6 +656,176 @@ mod wired {
         assert_eq!(regs.cs, 0x0800, "at the page it named");
         assert!(regs.rax > 100, "and the processor is running there");
         assert_eq!(rig.asks(), 3, "wired, the INIT, and the line and page");
+    }
+
+    /// Every engine this build has, the oracle first.
+    fn engines() -> Vec<Engine> {
+        #[allow(unused_mut)]
+        let mut all = alloc::vec![Engine::Interp];
+        #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+        all.extend([Engine::Jit, Engine::JitHost]);
+        all
+    }
+
+    /// Where a store that must never happen would land: RAM, which an INIT
+    /// leaves alone where it clears the registers that could have counted.
+    const MARK: u64 = 0x5000;
+
+    /// `mov dword [MARK], 0x600d600d`.
+    fn mark() -> Vec<u8> {
+        let mut code = alloc::vec![0xc7, 0x05];
+        code.extend_from_slice(&(MARK as u32).to_le_bytes());
+        code.extend_from_slice(&0x600d_600du32.to_le_bytes());
+        code
+    }
+
+    /// Run `code` on `engine` and on the oracle through the same budgets, and
+    /// insist they are the same machine after each. `budget` gives round
+    /// `n`'s length.
+    ///
+    /// The oracle is the interpreter with a controller that makes no promise,
+    /// so it is asked before every instruction: the definition of where an
+    /// INIT is taken. `watches` is for the core under test, which comes back.
+    fn engines_agree(
+        code: &[u8],
+        engine: Engine,
+        watches: bool,
+        setup: impl Fn(&Rig),
+        budget: impl Fn(u64) -> u64,
+    ) -> Rig {
+        let oracle = Rig::on(false, Engine::Interp);
+        let run = Rig::on(watches, engine);
+        for rig in [&oracle, &run] {
+            rig.pc.write(at::CODE0, code);
+            setup(rig);
+        }
+        for round in 0..40u64 {
+            let ticks = budget(round);
+            assert_eq!(oracle.pc.cpu.run_budget(ticks), ticks);
+            assert_eq!(run.pc.cpu.run_budget(ticks), ticks);
+            assert_eq!(
+                run.observe(),
+                oracle.observe(),
+                "{engine:?}, watches={watches}, round {round} of {ticks} ticks"
+            );
+            assert_eq!(
+                run.pc.read32(MARK),
+                oracle.pc.read32(MARK),
+                "{engine:?}, watches={watches}, round {round}"
+            );
+        }
+        run
+    }
+
+    /// Round `n`'s budget, in ticks.
+    type Budgets = fn(u64) -> u64;
+
+    /// The two shapes of budget the comparisons below are made under: one
+    /// long enough that a whole chain of blocks fits in the first, which is
+    /// where a block's own store is mid-block; and short ones of every
+    /// length, which put a budget's end on every instruction in turn.
+    fn budgets() -> [(&'static str, Budgets); 2] {
+        [
+            ("long", |_| 10_000),
+            ("short", |round| 1 + (round * 7) % 53),
+        ]
+    }
+
+    /// A processor that sends itself an INIT takes it before its next
+    /// instruction, on every engine.
+    ///
+    /// The message is addressed rather than sent with the *self* shorthand:
+    /// the destination field names this processor's own APIC ID, 0, in
+    /// physical mode (bit 11 clear), with the level bit (14) set and the
+    /// trigger mode (15) level, which is "INIT" rather than "INIT level
+    /// de-assert" (the interrupt command register, SDM Vol 3A §10.6.1).
+    ///
+    /// The store is the fifth instruction of a straight line, so a translated
+    /// engine meets it in the middle of a block. The interpreter reads the
+    /// controller's notice after every instruction; a block has to leave at
+    /// the boundary the store ends on, or the instructions behind it run on a
+    /// processor that was reset before them.
+    #[test]
+    fn an_init_a_processor_sends_itself_is_taken_where_the_interpreter_takes_it() {
+        let code = program(&[
+            &WARM_UP,
+            &store(ICR_HIGH, 0),
+            &store(ICR_LOW, INIT_ASSERT),
+            &mark(),
+            &WARM_UP,
+        ]);
+        for engine in engines() {
+            for watches in [true, false] {
+                for (name, budget) in budgets() {
+                    let rig = engines_agree(&code, engine, watches, |_| {}, budget);
+                    let what = alloc::format!("{engine:?}/{name}, watches={watches}");
+                    let regs = rig.pc.regs();
+                    assert_eq!(rig.pc.read32(MARK), 0, "{what}: nothing ran after it");
+                    assert_eq!((regs.cs, regs.rip), (0xf000, 0xfff0), "{what}");
+                    assert!(rig.pc.cpu.is_waiting_for_startup(), "{what}");
+                    assert!(rig.pc.cpu.init_held(), "{what}: still asserted");
+                    // The comparison means nothing if the interpreter ran the
+                    // store on the translated core's behalf: three increments
+                    // and the two register writes retired inside a block, and
+                    // nothing after them did.
+                    #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+                    if engine != Engine::Interp && watches && name == "long" {
+                        let stats = rig.pc.cpu.jit_stats().expect("a translating core");
+                        assert_eq!(stats.retired, 5, "{what}: {stats:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A processor cannot start itself up, and no engine lets it.
+    ///
+    /// A Start-Up is accepted only by a processor waiting for one (MP
+    /// specification v1.4 §B.4; SDM Vol 3A §10.6.1 lists it as delivery mode
+    /// `110`), and a processor that is waiting executes nothing, so there is
+    /// no instruction it could send one with: a single core has no way to
+    /// cause a Start-Up it then accepts. What it can do is write the whole
+    /// sequence in a straight line -- INIT, the level de-assert, the Start-Up
+    /// -- and the INIT is taken after the first write, leaving the other two
+    /// unexecuted and the line still asserted.
+    ///
+    /// An engine that asked its controller only at the end of the block would
+    /// run all three, find an INIT, a released line and a page together, and
+    /// come out of reset at the page: a processor that restarted itself.
+    #[test]
+    fn a_processor_cannot_start_itself_up_on_any_engine() {
+        let code = program(&[
+            &WARM_UP,
+            &store(ICR_HIGH, 0),
+            &store(ICR_LOW, INIT_ASSERT),
+            &store(ICR_LOW, INIT_DEASSERT),
+            &store(ICR_LOW, STARTUP | 0x08),
+            &mark(),
+        ]);
+        for engine in engines() {
+            for watches in [true, false] {
+                for (name, budget) in budgets() {
+                    let rig = engines_agree(
+                        &code,
+                        engine,
+                        watches,
+                        // inc ax ; jmp back -- where the Start-Up would land.
+                        |rig| rig.pc.write(0x8000, &[0x40, 0xeb, 0xfd]),
+                        budget,
+                    );
+                    let what = alloc::format!("{engine:?}/{name}, watches={watches}");
+                    let regs = rig.pc.regs();
+                    assert!(rig.pc.cpu.is_waiting_for_startup(), "{what}");
+                    assert!(rig.pc.cpu.init_held(), "{what}: the de-assert never ran");
+                    assert_eq!((regs.cs, regs.rip), (0xf000, 0xfff0), "{what}");
+                    assert_eq!(rig.pc.read32(MARK), 0, "{what}");
+                    assert!(
+                        rig.apic.waiting_for_startup(),
+                        "{what}: and the APIC was sent no Start-Up"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

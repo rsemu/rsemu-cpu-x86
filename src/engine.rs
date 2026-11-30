@@ -847,9 +847,38 @@ enum Admit {
 /// waiting for a `SIPI`, an interrupt shadow and the trap flag are all
 /// `State` this core writes with instructions the frontend does not lift, so
 /// none of them can change inside a block.
+///
+/// # The local controller, which is not a pin
+///
+/// An `INIT` or a Start-Up that arrives through this core's own interrupt
+/// controller is in none of the latches until the controller has been
+/// **asked** (`Lines::poll_intc`), and it can only be asked with the
+/// execution lock released — so `X86::advance` asks once, before the run, and
+/// nothing in here can ask again. Looking at the latches alone therefore saw
+/// nothing of what a block's own store did to the controller: a processor
+/// writing an `INIT` to its own interrupt command register ran on to the end
+/// of the chain, where the interpreter takes the `INIT` before the next
+/// instruction. And a straight line holding the whole sequence — `INIT`, the
+/// level de-assert, a Start-Up — ran all three writes and came out of reset
+/// at the page it had named itself, which no processor can do.
+///
+/// What can be read from in here is what the interpreter's own run reads
+/// between two instructions: `Lines::intc_wants_poll`, the controller's
+/// [`Notice`](crate::core::wire::Notice). Up, it says the answer may have
+/// moved; the block hands back at its next guest instruction boundary, or is
+/// not admitted, and the next `X86::advance` asks before anything else runs.
+/// A controller that made no promise always wants asking, so its core is
+/// never admitted and takes one interpreted instruction per ask — which is
+/// the machine `X86::interpret` runs for such a controller, and the only one
+/// that is right when nothing says when the answer changes.
+///
+/// First in the chain because it is the cheapest to be false: one relaxed
+/// load on a board with no local controller, which is every board that was
+/// paying nothing for this before.
 #[inline]
 fn pins_pending(lines: &Lines, iflag: bool) -> bool {
-    lines.init_latched()
+    lines.intc_wants_poll()
+        || lines.init_latched()
         || lines.init_held()
         || lines.startup_pending().is_some()
         || lines.nmi_pending()
