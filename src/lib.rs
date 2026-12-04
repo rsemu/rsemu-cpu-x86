@@ -549,6 +549,7 @@ pub mod flags {
 /// `if variant >= X` is the bug, and a type that cannot be compared cannot
 /// grow one. Ask [`Features`] instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Variant {
     /// 16-bit external bus, six-byte prefetch queue, real mode only.
     I8086,
