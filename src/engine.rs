@@ -1060,7 +1060,12 @@ fn admit(at: &mut Boundary, exec: &mut Exec<'_>, pc: u64) -> Admit {
 /// interpreter would return it.
 ///
 /// `remaining` is what is left of the caller's budget, and it is not advisory
-/// — see the module docs.
+/// — see the module docs. Nor is it fixed: an access that reaches a
+/// lazily-advanced device which now has an event inside the budget lowers it
+/// to that event (`Exec::settle`), in the interpreter and here alike, and
+/// [`IrHost::spent`] reads the lowered value ([`Host::settled`]), so a block
+/// leaves at the boundary an interpreted core would stop at. The third number
+/// returned is the allowance as the run left it.
 ///
 /// `position` is where this core publishes how far into its round it has got,
 /// carried into the one [`Exec`] every engine path below shares;
@@ -1090,11 +1095,12 @@ pub(super) fn advance(
     position: Option<&Position>,
     host: &HostExits,
     remaining: u64,
-) -> (u64, Option<Exit>) {
+) -> (u64, Option<Exit>, u64) {
     let Jit { disp, at: bound } = jit;
     let mut exec = Exec::new(state, mem, io, cfg, lines)
         .with_position(position)
         .with_host(host);
+    exec.room = remaining;
     let pc = exec.state.regs.rip;
 
     // The entry work for the *first* block, done here rather than through
@@ -1128,7 +1134,9 @@ pub(super) fn advance(
         admitted: true,
         rejected: None,
     };
-    let mut host = Host::new(&mut exec, pc, &admitted, remaining);
+    // `admit`'s walk may already have moved the end of the budget in.
+    let room = exec.room;
+    let mut host = Host::new(&mut exec, pc, &admitted, room);
     if admitted.leave {
         // The entry translation walked, and the walk brought a pin up. One
         // instruction retires and the run hands the boundary back, which is
@@ -1211,7 +1219,7 @@ pub(super) fn advance(
             }
             let used = exec.used;
             drain(disp, bound, &mut exec);
-            (used.max(1), exec.exit.take())
+            (used.max(1), exec.exit.take(), exec.room)
         }
         Stop::Unsupported { op, at } => panic!(
             "the x86 frontend emitted {op} at index {at}, which the IR backend cannot execute"
@@ -1262,8 +1270,8 @@ pub(super) fn advance(
             // chain of charges behind it that `X86::run_budget` must be told
             // about. It loops until the allowance is spent and asks again, so
             // a zero is never lost — reporting one here would be.
-            let (used, exit) = interpret(disp, bound, exec);
-            (used.max(1), exit)
+            let (used, exit, room) = interpret(disp, bound, exec);
+            (used.max(1), exit, room)
         }
         // `Budget` ends a full chain and `Spent` a block that left part-way
         // through because the caller's ticks ran out; both leave the guest at
@@ -1280,7 +1288,7 @@ pub(super) fn advance(
             close_bus(&mut exec, &world, frame, end, end_access);
             let used = exec.used;
             drain(disp, bound, &mut exec);
-            (used.max(1), None)
+            (used.max(1), None, exec.room)
         }
     }
 }
@@ -1290,7 +1298,7 @@ fn interpret(
     disp: &mut Dispatcher,
     bound: &mut Boundary,
     mut exec: Exec<'_>,
-) -> (u64, Option<Exit>) {
+) -> (u64, Option<Exit>, u64) {
     exec.step();
     bound.interpreted = bound.interpreted.wrapping_add(1);
     // `Exec::used` rather than `Exec::step`'s answer, which differ in exactly
@@ -1311,7 +1319,7 @@ fn interpret(
     // ran has charged, so the answer is never zero in the first place.
     let used = exec.used;
     drain(disp, bound, &mut exec);
-    (used, exec.exit.take())
+    (used, exec.exit.take(), exec.room)
 }
 
 /// Write the slot file back into the architectural register file.
@@ -1464,6 +1472,9 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         match admit(self.bound, host.exec, pc) {
             Admit::Ready(at) => {
                 self.at = *at;
+                // Its walk may have moved the end of the budget in, as the
+                // same walk does inside an interpreted instruction.
+                host.settled();
                 if self.at.leave {
                     // The same window as the prologue's, at a chained
                     // boundary: `Dispatcher::run` asked [`IrHost::spent`]
@@ -1674,6 +1685,20 @@ impl<'a, 'e> Host<'a, 'e> {
         self.allowance = 0;
     }
 
+    /// Lower this run's `allowance` to where an access moved the end of the
+    /// budget in, if one did (`Exec::settle`).
+    ///
+    /// The interpreter's own question, asked inside `Exec`'s bus entry points
+    /// — which is where every access that can reach a device goes, since an
+    /// inlined one reaches plain RAM — and carried to [`IrHost::spent`] the
+    /// way [`Host::hand_back`] carries an interrupt: through the one number
+    /// that function already compares. `Exec::room` and `allowance` count the
+    /// same clocks from the same start, `Exec::used` at zero.
+    #[inline]
+    fn settled(&mut self) {
+        self.allowance = self.allowance.min(self.exec.room);
+    }
+
     /// Whether the access that just returned put anything on the bus, read off
     /// the clock rather than off the call.
     ///
@@ -1861,6 +1886,7 @@ impl IrHost for Host<'_, '_> {
         if self.pins() {
             self.hand_back();
         }
+        self.settled();
         match done {
             Ok(v) => Ok(v),
             Err(fault) => Err(self.raise(fault)),
@@ -1895,6 +1921,7 @@ impl IrHost for Host<'_, '_> {
         if self.pins() || self.exec.mem.generation() != self.topology {
             self.hand_back();
         }
+        self.settled();
         match done {
             Ok(()) => Ok(()),
             Err(fault) => Err(self.raise(fault)),

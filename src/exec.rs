@@ -94,7 +94,7 @@
 use alloc::vec::Vec;
 
 use crate::core::exec::{Access as ExitAccess, Exit, ExitReason};
-use crate::core::sched::TickCursor;
+use crate::core::sched::{Stops, TickCursor};
 use crate::core::space::{AccessCache, AddressSpace, DirectSpan, MemAttrs, Perms, ReadCache};
 use crate::core::value::{Endian, Width};
 
@@ -1032,6 +1032,14 @@ pub(super) struct Exec<'a> {
     /// instruction** under the interpreter, so every field it carries is copied
     /// on every one of them, and a niche-optimised reference is one word.
     pub(super) position: Option<&'a Position>,
+    /// What an access asks whether it moved the end of the budget in
+    /// ([`Exec::settle`]): [`Position::stops`], borrowed out once so the
+    /// question is one load and a branch when no scheduled call is under way.
+    stops: Option<&'a Stops>,
+    /// The run's allowance in this borrow's clocks — compared against
+    /// [`Exec::used`] — which an access may lower ([`Exec::settle`]).
+    /// `u64::MAX` until a caller gives it one.
+    pub(super) room: u64,
     /// What the host asked to see, or `None` when it asked nothing — which is
     /// the common case and the reason this is an `Option`: every check below
     /// is one predictable branch on it. See [`Exec::with_host`].
@@ -1095,6 +1103,12 @@ pub(super) struct Position {
     /// timeline. A counter read past here would say the opposite to every
     /// other processor on the crystal.
     pub(super) ceiling: u64,
+    /// What this `run` call's accesses ask whether they moved the end of
+    /// the budget in (`core::sched::TickCursor::stops`, [`Exec::settle`]):
+    /// taken where the call re-anchors [`Position::origin`] and dropped as it
+    /// returns, because it answers for that one round. `None` outside a
+    /// scheduled call.
+    pub(super) stops: Option<Stops>,
 }
 
 impl Position {
@@ -1161,6 +1175,8 @@ impl<'a> Exec<'a> {
             wrote_n: 0,
             wrote_over: false,
             position: None,
+            stops: None,
+            room: u64::MAX,
             host: None,
             exit: None,
             insn_len: 0,
@@ -1346,7 +1362,49 @@ impl<'a> Exec<'a> {
     /// translation — have none.
     pub(super) fn with_position(mut self, position: Option<&'a Position>) -> Exec<'a> {
         self.position = position;
+        self.stops = position.and_then(|p| p.stops.as_ref());
         self
+    }
+
+    /// Ask the scheduler whether the access just made moved where this run
+    /// has to end (`core::sched::TickCursor::settle`), and lower
+    /// [`Exec::room`] to it if so.
+    ///
+    /// A write that starts a timer — an 8254 count, an HPET comparator, a
+    /// local APIC initial count — gives that device an event the round was
+    /// not bounded by, and a device is delivered its own events where a round
+    /// ends. The answer makes that event the round's end: the run loop stops
+    /// at the first instruction boundary at or past it, under every engine,
+    /// because every engine compares its clocks against this one number.
+    ///
+    /// Asked after each of the four bus entry points, where the position is
+    /// published, and not after an instruction fetch, which reaches no
+    /// lazily-advanced device ([`Exec::fetch_read`]). One load and a branch
+    /// on a core nothing is scheduling, and one relaxed atomic load more on
+    /// one that is when the access reached no such device.
+    #[inline]
+    fn settle(&mut self) {
+        if let Some(stops) = self.stops
+            && stops.touched()
+        {
+            self.settle_touched(stops);
+        }
+    }
+
+    /// The rare half of [`Exec::settle`]: the access reached a
+    /// lazily-advanced device.
+    #[cold]
+    #[inline(never)]
+    fn settle_touched(&mut self, stops: &Stops) {
+        let Some(position) = self.position else {
+            return;
+        };
+        let here = position.origin.wrapping_add(self.used);
+        if let Some(at) = stops.settle_touched(here) {
+            self.room = self
+                .room
+                .min(self.used.saturating_add(at.saturating_sub(here)));
+        }
     }
 
     /// Tell the cursor where this core has got to, immediately before an
@@ -1757,7 +1815,9 @@ impl<'a> Exec<'a> {
     fn phys_read_inline(&mut self, addr: u64, size: u8) -> u64 {
         self.charge(self.variant().bus_clocks());
         self.publish_position();
-        self.bus_read_inline(addr, size)
+        let value = self.bus_read_inline(addr, size);
+        self.settle();
+        value
     }
 
     /// One byte of the instruction stream off the bus: charged exactly as
@@ -1839,6 +1899,7 @@ impl<'a> Exec<'a> {
             self.state.faults = self.state.faults.wrapping_add(1);
             self.state.last_fault = addr;
         }
+        self.settle();
     }
 
     /// The access width for a byte count.
@@ -2201,7 +2262,9 @@ impl<'a> Exec<'a> {
             2 => Width::U16,
             _ => Width::U32,
         };
-        match io.read(u64::from(port), width, self.attrs) {
+        let read = io.read(u64::from(port), width, self.attrs);
+        self.settle();
+        match read {
             Ok(value) => value as u32,
             Err(_) => {
                 self.state.faults = self.state.faults.wrapping_add(1);
@@ -2233,6 +2296,7 @@ impl<'a> Exec<'a> {
             self.state.faults = self.state.faults.wrapping_add(1);
             self.state.last_fault = u64::from(port);
         }
+        self.settle();
     }
 
     /// An 8-bit I/O read, split into byte transactions where the part's data

@@ -3569,7 +3569,8 @@ impl X86 {
     /// nothing: `(0, Some(exit))` is a stop, where `(0, None)` is a core with
     /// nothing to do.
     pub fn step_to_exit(&self) -> (u64, Option<Exit>) {
-        self.interpret(0)
+        let (used, exit, _) = self.interpret(0);
+        (used, exit)
     }
 
     /// Interpret instructions until `remaining` clocks have been charged, and
@@ -3617,10 +3618,17 @@ impl X86 {
     /// call reports, with nothing charged before it, so a caller reads *stop*
     /// exactly where it did.
     ///
+    /// `remaining` can move in while the run is under way: an access that
+    /// reached a lazily-advanced device which now has an event inside the
+    /// budget lowers it to that event (`Exec::settle`), and the run then ends
+    /// at the first instruction that takes the charge there. The third number
+    /// returned is the allowance as it ended, counted from the start of this
+    /// call, for the caller to lower its own to.
+    ///
     /// What does change is who waits: a thread asking this core for its
     /// registers mid-run now waits for the run rather than for an instruction,
     /// as it already did under either translating engine.
-    fn interpret(&self, remaining: u64) -> (u64, Option<Exit>) {
+    fn interpret(&self, remaining: u64) -> (u64, Option<Exit>, u64) {
         // Ask this core's own interrupt controller what it has, **before** the
         // execution lock is taken: it takes its own, and it may drive this
         // core's `INTR` pin back while it is answering (§4.7). One relaxed load
@@ -3652,7 +3660,7 @@ impl X86 {
         // clone here was two reference-count round trips -- four locked
         // read-modify-writes -- per guest instruction.
         let Some(memory) = memory.as_deref() else {
-            return (0, None);
+            return (0, None, remaining);
         };
         // A translation cache has to hear what each interpreted instruction
         // wrote before the next block runs, so a core that owns one is
@@ -3664,6 +3672,7 @@ impl X86 {
         let mut exec = Exec::new(state, memory, io.as_deref(), &cfg, &self.lines)
             .with_position(position.as_ref())
             .with_host(host);
+        exec.room = remaining;
         let exit = loop {
             // The `reset` pin latches outside the lock; this is where the
             // latch becomes execution state, and it happens before the step so
@@ -3674,7 +3683,7 @@ impl X86 {
             let before = exec.used;
             exec.step();
             let exit = exec.exit.take();
-            if exit.is_some() || single || exec.used == before || exec.used >= remaining {
+            if exit.is_some() || single || exec.used == before || exec.used >= exec.room {
                 break exit;
             }
             // The controller has something, or cannot say that it has not:
@@ -3696,11 +3705,11 @@ impl X86 {
         if let Some(jit) = jit.as_mut() {
             jit.note_writes(&mut exec);
         }
-        let used = exec.used;
+        let (used, room) = (exec.used, exec.room);
         if let Some(position) = position {
             position.origin = position.origin.wrapping_add(used);
         }
-        (used, exit)
+        (used, exit, room)
     }
 
     /// Advance the core by one *unit of the configured engine*: one
@@ -3713,8 +3722,13 @@ impl X86 {
     /// boundary, so the core stops where an interpreted core would stop and
     /// carries the same `State::debt`. See `engine`'s module documentation for
     /// why that matters as far as the machine's state hash.
+    ///
+    /// The third number is what is left of `remaining` once the unit's
+    /// accesses have had their say, counted from the start of this call:
+    /// lower than `remaining` when one moved the end of the budget in
+    /// (`Exec::settle`).
     #[allow(unused_variables)]
-    fn advance(&self, remaining: u64) -> (u64, Option<Exit>) {
+    fn advance(&self, remaining: u64) -> (u64, Option<Exit>, u64) {
         #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
         if self.engine.translates() {
             self.lines.poll_intc();
@@ -3746,11 +3760,11 @@ impl X86 {
                 host,
             } = &mut *session;
             let Some(memory) = memory.clone() else {
-                return (0, None);
+                return (0, None, remaining);
             };
             let io = io.clone();
             let jit = jit.as_mut().expect("just installed");
-            let (used, exit) = engine::advance(
+            let (used, exit, room) = engine::advance(
                 jit,
                 state,
                 &memory,
@@ -3764,7 +3778,7 @@ impl X86 {
             if let Some(position) = position {
                 position.origin = position.origin.wrapping_add(used);
             }
-            return (used, exit);
+            return (used, exit, room);
         }
         self.interpret(remaining)
     }
@@ -3808,6 +3822,20 @@ impl X86 {
     /// it has to, or the scheduler never reaches the timer that would wake it
     /// — and its **time-stamp counter is charged the part it did not execute**
     /// (*Intel SDM* vol. 3B §17.17.1): one addition per round, never a spin.
+    ///
+    /// The budget can end short of `ticks`, at an event a device took on while
+    /// the core ran. A round's end is fixed before the core runs, from the
+    /// events the board's lazily-advanced devices have then, and a write that
+    /// arms a timer — an 8254 count, an HPET comparator, a local APIC initial
+    /// count — gives a device an event the round was not bounded by, which
+    /// used to be delivered where the round ended. Every bus access now asks
+    /// the scheduler whether it moved the end of the budget in
+    /// (`Exec::settle`, `core::sched::TickCursor::settle`): the core stops at
+    /// the first instruction boundary at or past the event, a halted one waits
+    /// only that far, the lowered allowance is reported as consumed and the
+    /// overrun carried as debt, and the scheduler ends the round there.
+    /// `tests/x86_counter_resolution.rs` has the reproduction, on every
+    /// engine.
     pub fn run_budget(&self, ticks: u64) -> u64 {
         let owed = {
             let mut session = self.session.lock();
@@ -3830,19 +3858,30 @@ impl X86 {
                 // has told every other processor on the crystal that this one
                 // stopped where the round did.
                 position.ceiling = anchor.wrapping_add(ticks);
+                // And what every access of this call asks whether it moved
+                // the end of the budget in (`Exec::settle`): once a call, as
+                // the anchor is taken.
+                position.stops = position.cursor.stops();
             }
             owed
         };
         if owed >= ticks {
             // The last instruction was longer than this whole budget: charge
             // the budget against the debt and execute nothing.
-            self.session.lock().state.debt = owed - ticks;
+            let mut session = self.session.lock();
+            session.state.debt = owed - ticks;
+            Self::drop_stops(&mut session);
             return ticks;
         }
-        let allowance = ticks - owed;
+        let mut allowance = ticks - owed;
         let mut used = 0u64;
         while used < allowance {
-            let n = self.advance(allowance - used).0;
+            let (n, _, room) = self.advance(allowance - used);
+            // A write that started a timer: the device's new event is where
+            // this budget now ends, and from here on it is an end like any
+            // other — the first instruction boundary at or past it stops the
+            // loop, under every engine, and the overrun is carried as debt.
+            allowance = allowance.min(used.saturating_add(room));
             if n == 0 {
                 // Halted with nothing pending, waiting for a Start-Up, held in
                 // INIT, shut down, or no address space. Either way retrying
@@ -3875,18 +3914,34 @@ impl X86 {
                 // executing — the next call re-anchors it either way, but
                 // `X86::tsc` and `X86::set_cycles` read it between rounds.
                 let mut session = self.session.lock();
+                // Never negative: the allowance moves in no further than
+                // where the core stood when an access moved it.
                 let idle = allowance - used;
                 session.state.debt = 0;
                 session.state.cycles = session.state.cycles.wrapping_add(idle);
                 if let Some(position) = session.position.as_mut() {
                     position.origin = position.origin.wrapping_add(idle);
                 }
-                return ticks;
+                Self::drop_stops(&mut session);
+                // `ticks`, unless an access moved the end of the budget in.
+                return owed + allowance;
             }
             used += n;
         }
-        self.session.lock().state.debt = used - allowance;
-        ticks
+        let mut session = self.session.lock();
+        session.state.debt = used - allowance;
+        Self::drop_stops(&mut session);
+        // `ticks`, unless an access moved the end of the budget in: then the
+        // lowered allowance, which the scheduler ends the round on.
+        owed + allowance
+    }
+
+    /// Let go of the round's stop view as a `run_budget` call returns: it
+    /// answers for that round alone (`core::sched::TickCursor::stops`).
+    fn drop_stops(session: &mut Session) {
+        if let Some(position) = session.position.as_mut() {
+            position.stops = None;
+        }
     }
 
     /// Clocks owed to the next budget — see [`run_budget`](X86::run_budget).
@@ -3927,7 +3982,7 @@ impl X86 {
         let allowance = ticks - owed;
         let mut used = 0u64;
         while used < allowance {
-            let (n, exit) = self.advance(allowance - used);
+            let (n, exit, _) = self.advance(allowance - used);
             used += n;
             let exit = match exit {
                 Some(exit) => Some(exit),
@@ -4092,10 +4147,15 @@ impl X86 {
     /// this core at the end of its budget, which is legitimate
     /// ([`SafePoint`](crate::core::sched::SafePoint)) and unchanged.
     pub fn attach_cursor(&self, cursor: &TickCursor) {
+        // This core ends a budget at an event a device takes on while it runs
+        // (`run_budget`, `Exec::settle`), so the scheduler builds it the means
+        // to ask.
+        cursor.stop_at_new_events();
         self.session.lock().position = Some(Position {
             cursor: cursor.clone(),
             origin: cursor.anchor(),
             ceiling: u64::MAX,
+            stops: None,
         });
     }
 
