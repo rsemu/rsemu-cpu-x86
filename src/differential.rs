@@ -1905,7 +1905,11 @@ pub fn compare_cached(case: &Case, blocks: usize) -> Result<Verdict, Divergence>
 /// As [`compare_cached`], plus a code buffer the kernel would not give.
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "jit-x86", feature = "jit-arm64"))))]
 #[allow(clippy::missing_panics_doc)]
@@ -1920,7 +1924,11 @@ fn dispatcher(compiled: bool) -> Dispatcher {
     let disp = Dispatcher::with_cache(BlockCache::with_capacity(256));
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     if compiled {
         return disp.with_backend(
@@ -2117,7 +2125,11 @@ pub fn measure_cached(case: &Case, blocks: usize) -> Result<CachedRun, Divergenc
 /// As [`compare_compiled`].
 #[cfg(any(
     all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-    all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+    all(
+        feature = "jit-arm64",
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "aarch64"
+    )
 ))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "jit-x86", feature = "jit-arm64"))))]
 #[allow(clippy::missing_panics_doc)]
@@ -3820,7 +3832,11 @@ mod tests {
     /// only harness that covers those lowerings against a real guest.
     #[cfg(any(
         all(feature = "jit-x86", target_os = "linux", target_arch = "x86_64"),
-        all(feature = "jit-arm64", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "jit-arm64",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     mod compiled {
         use super::*;
