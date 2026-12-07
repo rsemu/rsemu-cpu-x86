@@ -402,7 +402,7 @@ mod simd;
 mod xsave;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 // A real firmware image, read from wherever an environment variable points and
 // never vendored — the same rule the conformance corpus follows
@@ -3154,6 +3154,16 @@ impl X86 {
     #[must_use]
     pub fn io_space(&self) -> Option<Arc<AddressSpace>> {
         self.session.lock().io.clone()
+    }
+
+    /// The notice this core hands its local interrupt controller to watch.
+    ///
+    /// Not API: the PC family's tests count its references to show that a
+    /// controller does not keep the core alive (`dev/pc/apic/cpu_tests.rs`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn intc_notice(&self) -> &Arc<Notice> {
+        &self.lines.intc_notice
     }
 
     /// The register file.

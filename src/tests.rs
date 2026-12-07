@@ -1244,7 +1244,11 @@ fn an_older_chunk_migrates_to_what_this_build_writes() {
     let v9 = &v10[..v10.len() - 16 * 16];
     let v8 = &v9[..v9.len() - 8];
 
-    let table = crate::machine::default_migrations().unwrap();
+    let table = {
+        let mut m = crate::core::state::Migrations::new();
+        crate::cpu::x86::migrations(&mut m).expect("the component's migrations");
+        m
+    };
     assert_eq!(table.steps_for("cpu.x86"), alloc::vec![8, 9]);
     for (from, old) in [(8, v8), (9, v9)] {
         let up = table
@@ -1490,27 +1494,27 @@ use super::prot::{SegReg, Sys, ar, cr0, sys_type, tss32};
 
 /// Where the test machine puts things, so the numbers in each test mean
 /// something.
-mod at {
+pub(crate) mod at {
     /// The global descriptor table.
-    pub(super) const GDT: u64 = 0x1000;
+    pub(crate) const GDT: u64 = 0x1000;
     /// The interrupt descriptor table.
-    pub(super) const IDT: u64 = 0x1800;
+    pub(crate) const IDT: u64 = 0x1800;
     /// The task state segment.
-    pub(super) const TSS: u64 = 0x2000;
+    pub(crate) const TSS: u64 = 0x2000;
     /// Ring-0 code.
-    pub(super) const CODE0: u64 = 0x3000;
+    pub(crate) const CODE0: u64 = 0x3000;
     /// Ring-3 code.
-    pub(super) const CODE3: u64 = 0x4000;
+    pub(crate) const CODE3: u64 = 0x4000;
     /// The page directory.
-    pub(super) const PDIR: u64 = 0x5000;
+    pub(crate) const PDIR: u64 = 0x5000;
     /// The first page table.
-    pub(super) const PTAB: u64 = 0x6000;
+    pub(crate) const PTAB: u64 = 0x6000;
     /// Scratch, for a test to write a marker into.
-    pub(super) const MARK: u64 = 0x7000;
+    pub(crate) const MARK: u64 = 0x7000;
     /// The top of the ring-0 stack.
-    pub(super) const STACK0: u64 = 0x9000;
+    pub(crate) const STACK0: u64 = 0x9000;
     /// The top of the ring-3 stack.
-    pub(super) const STACK3: u64 = 0xa000;
+    pub(crate) const STACK3: u64 = 0xa000;
 }
 
 /// Access-rights words for the descriptors these tests build.
@@ -1547,7 +1551,7 @@ fn descriptor(base: u64, limit: u32, ar_bits: u32) -> (u32, u32) {
 }
 
 /// The two doublewords of a gate.
-fn gate(selector: u16, offset: u32, kind: u8, dpl: u8) -> (u32, u32) {
+pub(crate) fn gate(selector: u16, offset: u32, kind: u8, dpl: u8) -> (u32, u32) {
     let low = (offset & 0xffff) | (u32::from(selector) << 16);
     let high = (offset & 0xffff_0000)
         | ar::PRESENT
@@ -1558,21 +1562,21 @@ fn gate(selector: u16, offset: u32, kind: u8, dpl: u8) -> (u32, u32) {
 
 /// A 32-bit core with 4 MiB of RAM at zero and the top 64 KiB of the address
 /// space populated, so the reset vector is reachable.
-struct Pc {
-    cpu: Arc<X86>,
-    ram: Arc<RamStore>,
-    rom: Arc<RamStore>,
-    ports: Arc<RamStore>,
+pub(crate) struct Pc {
+    pub(crate) cpu: Arc<X86>,
+    pub(crate) ram: Arc<RamStore>,
+    pub(crate) rom: Arc<RamStore>,
+    pub(crate) ports: Arc<RamStore>,
 }
 
 impl Pc {
-    fn new(variant: Variant) -> Pc {
+    pub(crate) fn new(variant: Variant) -> Pc {
         Pc::with_features(variant, variant.features())
     }
 
     /// The same core with a narrowed extension set — a 486 with no
     /// floating-point unit, say.
-    fn with_features(variant: Variant, features: Features) -> Pc {
+    pub(crate) fn with_features(variant: Variant, features: Features) -> Pc {
         let ram = Arc::new(RamStore::new(0x40_0000));
         let rom = Arc::new(RamStore::new(0x1_0000));
         let mem = AddressSpace::new("mem", 32);
@@ -1604,13 +1608,13 @@ impl Pc {
         }
     }
 
-    fn write(&self, addr: u64, bytes: &[u8]) {
+    pub(crate) fn write(&self, addr: u64, bytes: &[u8]) {
         for (i, byte) in bytes.iter().enumerate() {
             self.ram.write_u8(addr + i as u64, *byte).unwrap();
         }
     }
 
-    fn write32(&self, addr: u64, value: u64) {
+    pub(crate) fn write32(&self, addr: u64, value: u64) {
         for i in 0..4u64 {
             self.ram
                 .write_u8(addr + i, (value >> (8 * i)) as u8)
@@ -1618,7 +1622,7 @@ impl Pc {
         }
     }
 
-    fn read32(&self, addr: u64) -> u64 {
+    pub(crate) fn read32(&self, addr: u64) -> u64 {
         let mut value = 0u64;
         for i in 0..4u64 {
             value |= u64::from(self.ram.read_u8(addr + i).unwrap()) << (8 * i);
@@ -1627,7 +1631,7 @@ impl Pc {
     }
 
     /// Put bytes in the ROM window, whose base is `0xffff0000`.
-    fn rom(&self, offset: u32, bytes: &[u8]) {
+    pub(crate) fn rom(&self, offset: u32, bytes: &[u8]) {
         for (i, byte) in bytes.iter().enumerate() {
             self.rom
                 .write_u8(u64::from(offset) + i as u64, *byte)
@@ -1636,20 +1640,20 @@ impl Pc {
     }
 
     /// Write a descriptor into the global descriptor table.
-    fn gdt(&self, index: u64, pair: (u32, u32)) {
+    pub(crate) fn gdt(&self, index: u64, pair: (u32, u32)) {
         self.write32(at::GDT + index * 8, u64::from(pair.0));
         self.write32(at::GDT + index * 8 + 4, u64::from(pair.1));
     }
 
     /// Write a gate into the interrupt descriptor table.
-    fn idt(&self, vector: u64, pair: (u32, u32)) {
+    pub(crate) fn idt(&self, vector: u64, pair: (u32, u32)) {
         self.write32(at::IDT + vector * 8, u64::from(pair.0));
         self.write32(at::IDT + vector * 8 + 4, u64::from(pair.1));
     }
 
     /// Start executing in real mode at `cs:eip`, with the reset sequence
     /// already done.
-    fn start_real(&self, cs: u16, eip: u32) {
+    pub(crate) fn start_real(&self, cs: u16, eip: u32) {
         let mut regs = self.cpu.regs();
         regs.cs = cs;
         regs.rip = u64::from(eip);
@@ -1664,7 +1668,7 @@ impl Pc {
     /// `entering_protected_mode_reloads_the_cached_descriptor` tests. Every
     /// other test here starts from the far side of it, because a bring-up
     /// sequence in front of each one tests the same thing twenty times.
-    fn start_protected(&self) {
+    pub(crate) fn start_protected(&self) {
         self.gdt(0, (0, 0));
         self.gdt(1, descriptor(0, 0xffff_ffff, rights::CODE32));
         self.gdt(2, descriptor(0, 0xffff_ffff, rights::DATA32));
@@ -1713,7 +1717,7 @@ impl Pc {
     ///
     /// Returns how many steps actually happened, so a test can assert that the
     /// program reached its `hlt` rather than wandering.
-    fn run(&self, limit: usize) -> usize {
+    pub(crate) fn run(&self, limit: usize) -> usize {
         for n in 0..limit {
             if self.cpu.step() == 0 {
                 return n;
@@ -1722,12 +1726,12 @@ impl Pc {
         limit
     }
 
-    fn regs(&self) -> Regs {
+    pub(crate) fn regs(&self) -> Regs {
         self.cpu.regs()
     }
 }
 
-fn pc386() -> Pc {
+pub(crate) fn pc386() -> Pc {
     Pc::new(Variant::I80486)
 }
 
