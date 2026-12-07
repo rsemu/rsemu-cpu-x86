@@ -372,6 +372,8 @@ mod bmi;
 pub mod disasm;
 mod exec;
 pub mod gdb;
+#[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+pub mod trace;
 
 #[cfg(feature = "cpu-x86-lift")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-x86-lift")))]
@@ -4555,6 +4557,8 @@ pub static I8086_CLASS: DeviceClass = DeviceClass {
 /// If another family already claimed one of the classes or migration steps.
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("cpu-x86", |c| {
+        #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+        c.add_trace_hook(trace::HOOK);
         // The narrow view first: it is what a lookup with no instance to
         // look at answers with (`core::debug::for_class`).
         c.add_gdb_arch(&gdb::I386);
