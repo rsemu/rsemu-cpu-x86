@@ -256,7 +256,7 @@ fn rewiring_the_controller_starts_from_an_ask() {
 
 /// A real `pc.lapic` in front of the core, and every way it has of
 /// interrupting.
-#[cfg(feature = "dev-pc-apic")]
+#[cfg(feature = "dev-pc")]
 mod wired {
     use super::*;
     use crate::core::value::Width;
