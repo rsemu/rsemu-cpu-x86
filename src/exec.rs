@@ -970,6 +970,29 @@ impl State {
     }
 }
 
+/// What a locked instruction's write of its operand checks against: the
+/// last read it made, and whether a write found the location changed.
+///
+/// The bus lock excludes the other locked instructions on the space and not
+/// a sibling's plain store, which could land between a locked instruction's
+/// read and its write and be overwritten. Linux's x86 spinlocks are taken by
+/// a `LOCK CMPXCHG` and released by a plain `MOV`, so that is a release
+/// lost and a lock held for ever. So a locked instruction's write of the
+/// location it last read stores only if the location still holds that
+/// value, as one host compare-exchange where it is plain RAM
+/// (`SpaceView::compare_exchange_ram`); when it does not, the write is not
+/// made, `lost` is set, and the instruction is executed again with the
+/// register file it was executed with. Under the bus lock
+/// nothing else changes the location, so on one host thread the first
+/// attempt is the only one.
+#[derive(Debug, Clone, Copy, Default)]
+struct LockWatch {
+    /// The last read: post-A20 physical address, size, value.
+    last: Option<(u64, u8, u64)>,
+    /// A write found the location changed since it was read.
+    lost: bool,
+}
+
 /// One step's worth of execution, borrowing everything it needs.
 ///
 /// Created per step rather than stored: it holds the per-instruction
@@ -1054,6 +1077,11 @@ pub(super) struct Exec<'a> {
     /// leaves the core: latching it is part of *delivering* a page fault, and
     /// a fault the host takes is not delivered.
     pub(super) cr2_entry: u64,
+    /// Inside a `LOCK`-prefixed instruction (or an implicitly locked
+    /// `XCHG`), the last bus read it made, so that the write of the same
+    /// location stores only if the location still holds what was read
+    /// ([`LockWatch`]). `None` outside one.
+    lock_watch: Option<LockWatch>,
 }
 
 /// Where this core publishes its position (`core::sched::TickCursor`), and
@@ -1181,6 +1209,7 @@ impl<'a> Exec<'a> {
             exit: None,
             insn_len: 0,
             cr2_entry,
+            lock_watch: None,
         }
     }
 
@@ -1816,6 +1845,12 @@ impl<'a> Exec<'a> {
         self.charge(self.variant().bus_clocks());
         self.publish_position();
         let value = self.bus_read_inline(addr, size);
+        if self.lock_watch.is_some() {
+            let at = self.masked(addr);
+            if let Some(watch) = &mut self.lock_watch {
+                watch.last = Some((at, size, value));
+            }
+        }
         self.settle();
         value
     }
@@ -1884,6 +1919,10 @@ impl<'a> Exec<'a> {
         let width = Self::width_of(size);
         let addr = self.masked(addr);
         self.note_write(addr);
+        if self.lock_watch.is_some() && self.locked_write(addr, size, width, value) {
+            self.settle();
+            return;
+        }
         // `AddressSpace::write`, made straight into the store where the
         // address is plain RAM: the same bytes, the same dirty page, the same
         // word to the exclusive monitor, and the same error — and for a
@@ -1900,6 +1939,42 @@ impl<'a> Exec<'a> {
             self.state.last_fault = addr;
         }
         self.settle();
+    }
+
+    /// A locked instruction's write of `addr`, if it is of the location the
+    /// instruction last read ([`LockWatch`]): stored only if it still holds
+    /// what was read, and `true` — the write is accounted for — whether or
+    /// not it did. `false` for any other write, which is made as every write
+    /// is.
+    #[cold]
+    #[inline(never)]
+    fn locked_write(&mut self, addr: u64, size: u8, width: Width, value: u64) -> bool {
+        let Some(watch) = self.lock_watch.as_mut() else {
+            return false;
+        };
+        let Some((at, read, expected)) = watch.last.take() else {
+            return false;
+        };
+        if at != addr || read != size {
+            return false;
+        }
+        let mem = self.mem;
+        let exchanged = mem.try_view().and_then(|view| {
+            view.compare_exchange_ram(addr, width, expected, value & Self::mask(size))
+        });
+        match exchanged {
+            None => false,
+            Some(Ok(true)) => true,
+            Some(Ok(false)) => {
+                watch.lost = true;
+                true
+            }
+            Some(Err(_)) => {
+                self.state.faults = self.state.faults.wrapping_add(1);
+                self.state.last_fault = addr;
+                true
+            }
+        }
     }
 
     /// The access width for a byte count.
@@ -2858,7 +2933,24 @@ impl<'a> Exec<'a> {
         if plan.locks {
             let mem = self.mem;
             let _bus = mem.bus_lock().acquire();
-            return self.execute(fields, plan);
+            // And the write of the operand stores only if it still holds what
+            // the instruction read ([`LockWatch`]); when a sibling's plain
+            // store landed in between, the instruction is made again.
+            //
+            // Again with the register file as `execute` found it — the
+            // instruction pointer already past the instruction — rather than
+            // as the instruction found it.
+            let (before, ea) = (self.state.regs, self.ea);
+            loop {
+                self.lock_watch = Some(LockWatch::default());
+                let done = self.execute(fields, plan);
+                let lost = self.lock_watch.take().is_some_and(|w| w.lost);
+                if !lost || done.is_err() {
+                    return done;
+                }
+                self.state.regs = before;
+                self.ea = ea;
+            }
         }
         self.execute(fields, plan)
     }
