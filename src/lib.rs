@@ -4544,9 +4544,10 @@ pub static I8086_CLASS: DeviceClass = DeviceClass {
     },
 };
 
-/// Register the x86 core with a [`Catalog`](crate::machine::Catalog), under the
-/// family key `cpu-x86`: classes, bindings, schemas and snapshot migrations
-/// (`docs/split/design.md` §2.1). A second call is a no-op.
+/// Register the x86 core with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `cpu-x86`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
 ///
 /// # Errors
 ///
