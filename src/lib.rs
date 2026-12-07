@@ -402,7 +402,13 @@ mod simd;
 mod xsave;
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
+
+// The bare machine the tests run on: the core's tests and the PC family's
+// (`docs/split/design.md` §4). Not API.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod testkit;
 
 // A real firmware image, read from wherever an environment variable points and
 // never vendored — the same rule the conformance corpus follows
