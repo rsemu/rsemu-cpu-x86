@@ -3922,7 +3922,7 @@ fn a_snapshot_round_trips_the_hidden_descriptor_caches() {
 
 #[test]
 fn the_first_sixty_four_bytes_of_a_saved_core_are_gdbs_register_block() {
-    // `host::gdb::arch` indexes straight into this prefix rather than
+    // `cpu::x86::gdb` indexes straight into this prefix rather than
     // translating, so the two layouts have to agree by construction.
     let pc = pc386();
     pc.start_protected();

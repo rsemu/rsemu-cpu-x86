@@ -371,6 +371,7 @@ mod avx;
 mod bmi;
 pub mod disasm;
 mod exec;
+pub mod gdb;
 
 #[cfg(feature = "cpu-x86-lift")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-x86-lift")))]
@@ -4554,6 +4555,11 @@ pub static I8086_CLASS: DeviceClass = DeviceClass {
 /// If another family already claimed one of the classes or migration steps.
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("cpu-x86", |c| {
+        // The narrow view first: it is what a lookup with no instance to
+        // look at answers with (`core::debug::for_class`).
+        c.add_gdb_arch(&gdb::I386);
+        c.add_gdb_arch(&gdb::AMD64);
+        c.add_gdb_arch(&gdb::I8086);
         c.add_classes(register_classes, bind, schemas())?;
         migrations(c.migrations_mut())
     })
@@ -4765,7 +4771,7 @@ impl Device for X86 {
     /// The **first sixty-four bytes are gdb's i386 core register block**, in
     /// its order and at its widths: eight general registers, `EIP`, `EFLAGS`,
     /// then `CS`, `SS`, `DS`, `ES`, `FS`, `GS` as doublewords. That is not a
-    /// coincidence — `host::gdb::arch` indexes straight into this prefix, and
+    /// coincidence — `cpu::x86::gdb` indexes straight into this prefix, and
     /// making the layouts agree removes a translation step that could drift.
     ///
     /// After the prefix come the hidden descriptor caches, which are
@@ -4778,7 +4784,7 @@ impl Device for X86 {
     /// The **long-mode block** comes last, and it comes last on purpose: the
     /// sixteen 64-bit general registers, `RIP`, `CR4`, `EFER` and the four
     /// segment-base and `SYSCALL` model-specific registers. Appending rather
-    /// than widening the gdb prefix in place keeps `host::gdb::arch`'s
+    /// than widening the gdb prefix in place keeps `cpu::x86::gdb`'s
     /// indexing into the first sixty-four bytes valid, and the whole of the
     /// register file is still written exactly once — the prefix holds each
     /// register's low half and this block replaces it with the full width.
@@ -4864,7 +4870,7 @@ impl Device for X86 {
         w.write_u64(state.sys.sfmask)?;
         // The floating-point block, appended for the same reason the
         // long-mode block was: everything before it keeps the offset it had,
-        // so `host::gdb::arch`'s indexing into the first sixty-four bytes and
+        // so `cpu::x86::gdb`'s indexing into the first sixty-four bytes and
         // every chunk a previous version wrote stay where they were.
         //
         // Written unconditionally, on an 8088 as much as on an x86-64. A chunk
@@ -4908,14 +4914,14 @@ impl Device for X86 {
         w.write_u8(page.unwrap_or(0))?;
         // `IA32_MISC_ENABLE`, appended for the reason the three blocks before
         // it were: everything ahead of it keeps the offset it had, so
-        // `host::gdb::arch`'s indexing into the first sixty-four bytes is
+        // `cpu::x86::gdb`'s indexing into the first sixty-four bytes is
         // untouched. It is one register rather than a block because it is the
         // only model-specific register this core has that is not already in
         // the long-mode block — and it is not in there because a part can have
         // it without having long mode.
         w.write_u64(state.sys.misc_enable)?;
         // The memory-type range registers, appended for the reason every block
-        // above was: nothing ahead of them moves, so `host::gdb::arch`'s
+        // above was: nothing ahead of them moves, so `cpu::x86::gdb`'s
         // indexing into the first sixty-four bytes still lands where it did.
         // They go in whatever `Features::mtrr` says, because a chunk whose
         // length depended on the feature set would be a second thing to get

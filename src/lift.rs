@@ -378,7 +378,7 @@
 //!    worth writing down because it is the opposite of what a renumbering here
 //!    looks like it should touch: the numbering is this frontend's private
 //!    contract with its own host, so the x86 **snapshot** never sees it —
-//!    `cpu::x86`'s `save`/`load`, its chunk version, `host::gdb::arch`'s
+//!    `cpu::x86`'s `save`/`load`, its chunk version, `cpu::x86::gdb`'s
 //!    `verified_version` and `accel::state` are all untouched by this file.
 //!    It is sixteen slots in *both* worlds rather than eight that become
 //!    sixteen: below long mode the decoder cannot produce a register number
