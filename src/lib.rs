@@ -4544,6 +4544,20 @@ pub static I8086_CLASS: DeviceClass = DeviceClass {
     },
 };
 
+/// Register the x86 core with a [`Catalog`](crate::machine::Catalog), under the
+/// family key `cpu-x86`: classes, bindings, schemas and snapshot migrations
+/// (`docs/split/design.md` §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("cpu-x86", |c| {
+        c.add_classes(register_classes, bind, schemas())?;
+        migrations(c.migrations_mut())
+    })
+}
+
 /// Add this core's classes to a registry.
 ///
 /// Registration is explicit per feature rather than link-time magic
@@ -4553,7 +4567,7 @@ pub static I8086_CLASS: DeviceClass = DeviceClass {
 /// # Errors
 ///
 /// If something already claimed either name.
-pub fn register(reg: &mut Registry) -> Result<()> {
+pub fn register_classes(reg: &mut Registry) -> Result<()> {
     reg.add(&CLASS)?;
     reg.add(&I8086_CLASS)
 }
