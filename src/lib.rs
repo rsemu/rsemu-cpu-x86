@@ -307,8 +307,8 @@
 //!
 //! ```
 //! use std::sync::Arc;
-//! use rsemu::core::space::{AddressSpace, RamStore, Region};
-//! use rsemu::cpu::x86::{Config, X86};
+//! use rsemu_core::space::{AddressSpace, RamStore, Region};
+//! use rsemu_cpu_x86::{Config, X86};
 //!
 //! // A megabyte of RAM, and `mov ax, 0x1234` at the reset vector.
 //! let ram = Arc::new(RamStore::new(0x10_0000));
@@ -367,6 +367,42 @@
 //! that people reach for when x86 gets hard and records that all three are
 //! forbidden.
 
+#![cfg(feature = "cpu-x86")]
+#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+extern crate alloc;
+
+// Path-preserving imports (rsemu docs/split/design.md §1.1). The code here
+// moved out of the rsemu monolith and still names `crate::core::…`,
+// `crate::dev::…` and so on; these resolve those paths to the crates that
+// hold them now. Transitional: the paths can be rewritten to the direct form
+// at leisure.
+#[allow(unused_imports)]
+use rsemu_core as core;
+#[allow(unused_imports)]
+use rsemu_core::host;
+#[allow(unused_imports)]
+use rsemu_core::machine;
+#[cfg(feature = "rsemu-float")]
+#[allow(unused_imports)]
+use rsemu_float as float;
+#[cfg(feature = "rsemu-ir")]
+#[allow(unused_imports)]
+use rsemu_ir as ir;
+#[cfg(feature = "rsemu-jit")]
+#[allow(unused_imports)]
+use rsemu_jit as jit;
+#[allow(unused_imports)]
+pub(crate) mod cpu {
+    pub(crate) use crate as x86;
+}
+#[allow(unused_imports)]
+pub(crate) mod dev {
+    pub(crate) use rsemu_core::dev::*;
+    pub(crate) use rsemu_core::dt::fdt;
+}
+
 mod avx;
 mod bmi;
 pub mod disasm;
@@ -421,12 +457,12 @@ mod firmware;
 #[cfg(all(test, feature = "std"))]
 mod conformance;
 
+use ::core::fmt;
+use ::core::ops::Range;
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::fmt;
-use core::ops::Range;
 
 use crate::core::device::{
     DebugTranslation, Device, DeviceClass, Initiator, PropertySpec, RealizeCtx, ResetKind, SinkPin,
@@ -2323,7 +2359,7 @@ impl Lines {
 
     /// The guest entered the handler for `vector`, raised as `origin`.
     #[inline]
-    pub(super) fn count_event(&self, vector: u8, origin: exec::Origin) {
+    pub(crate) fn count_event(&self, vector: u8, origin: exec::Origin) {
         let vector = u32::from(vector);
         self.exceptions.count(match origin {
             exec::Origin::Exception => vector,
@@ -5458,7 +5494,7 @@ pub fn describe_isa() -> String {
 /// page is listed after the primary one on the parts that have it.
 #[must_use]
 pub fn describe_isa_for(variant: Variant) -> String {
-    use core::fmt::Write as _;
+    use ::core::fmt::Write as _;
     let map = variant.map();
     let mut out = String::new();
     let mark = |class: isa::Class| match class {

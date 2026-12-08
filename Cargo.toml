@@ -1,0 +1,157 @@
+[package]
+name          = "rsemu-cpu-x86"
+version       = "0.1.0"
+edition       = "2024"
+# The floor rsemu holds to (its Cargo.toml says why); CI builds on it.
+rust-version  = "1.91"
+authors       = ["Karpeles Lab Inc."]
+license       = "MIT"
+description   = "x86 (16/32/64-bit) CPU core for the rsemu emulator"
+repository    = "https://github.com/rsemu/rsemu-cpu-x86"
+homepage      = "https://github.com/rsemu/rsemu"
+readme        = "README.md"
+keywords      = ["emulator", "emulation", "no_std"]
+categories    = ["emulators", "no-std"]
+# What ships is what a dependent compiles: `src/` and the files it
+# `include_str!`s. Tests, docs, scripts and CI stay in the repository, and so
+# do the in-tree unit-test files, which only `cfg(test)` declares.
+exclude = [
+    "/.github",
+    "/docs",
+    "/scripts",
+    "/tests",
+    "/fuzz",
+    "/benches",
+    "/CLAUDE.md",
+    "/release-plz.toml",
+    "/CHANGELOG.md",
+    "/src/**/tests.rs",
+    "/src/**/tests/",
+    "/src/**/tests_*.rs",
+    "/src/**/*tests.rs",
+    "/src/**/conformance.rs",
+    "/machines/tests",
+]
+
+[dependencies]
+rsemu-float = { version = "0.1", default-features = false, optional = true }
+rsemu-core = { version = "0.1", default-features = false }
+rsemu-ir = { version = "0.1", default-features = false, optional = true }
+rsemu-jit = { version = "0.1", default-features = false, optional = true }
+
+[dev-dependencies]
+rsemu-core = { version = "0.1", features = ["test-support"] }
+
+[features]
+# `std` is a default feature, as in rsemu: `--no-default-features` is the
+# `no_std` build. A dependent names exactly the components it wants; every
+# component feature has the same name as in rsemu, and a name that belongs to
+# another rsemu crate is forwarded to it (docs/split/design.md §3).
+default = ["std", "cpu-x86"]
+
+# The Intel x86 core (src/cpu/x86): one interpreter covering the 8086, the
+# 8088, the 80386, the 80486 and a generic x86-64, chosen by a construction
+# property rather than a build flag. Real mode with every documented and
+# undocumented 8086 encoding and the segment:offset wrap at 1 MiB; and, on the
+# 32-bit parts, protected mode with the descriptor tables and the hidden
+# descriptor caches, privilege levels, call/interrupt/trap/task gates, the task
+# state segment and task switching, two-level paging with a
+# translation-lookaside buffer and page faults, the full exception model
+# including the double fault, the two-byte `0F` opcode page, and CPUID; and, on
+# the last, long mode with `REX`, sixteen 64-bit registers and four-level
+# paging. The **x87 unit and SSE/SSE2** are here too, computed through `float`
+# rather than on host floating point, which is why this feature enables it:
+# the eight-register stack with its tag word and precision control, `MXCSR`,
+# the scalar and packed arithmetic, and `FXSAVE`/`FXRSTOR`. A separate I/O
+# address space, the prefetch queue, and a disassembler generated from the same
+# tables. Gated against SingleStepTests/8088 — a corpus captured from real
+# silicon — run both as an 8088 and as a 386. Adds no dependencies and is
+# `no_std + alloc`.
+cpu-x86 = ["rsemu-float", "rsemu-float/float"]
+
+# The x86 IR frontend (src/cpu/x86/lift.rs): lifting 32-bit protected-mode
+# guest instructions into `ir::Block`s — the *second* frontend for the
+# translation IR, after RISC-V, and the one that exercises the two things
+# RISC-V could not. Flags: six of them written by nearly every arithmetic
+# instruction and read by almost none, computed as ordinary temporaries and
+# then removed by dead-code elimination wherever no boundary can observe them
+# (ROADMAP.md §9, and the IR's own decision 1). Self-modifying code: x86 makes
+# coherent instruction caches architectural, so a store gets a run-time test of
+# its linear page against the block's own and turns a self-modifying store into
+# a precise side exit — the *within-block* hook `jit::dispatch` records that an
+# x86 frontend would need.
+#
+# The subset is 32-bit protected mode and 64-bit long mode, with or without
+# paging: the ALU, MOV/MOVZX/MOVSX/MOVSXD/LEA, the shifts and rotates,
+# MUL/IMUL, BSF/BSR, SETcc/CMOVcc, the stack, and the near transfers of
+# control. Under paging a block is keyed on
+# the physical address its entry translation resolved to rather than on a CR3
+# generation, which is the same answer the RISC-V engine reached after
+# measuring a generation being unusable on a real guest; the caller owes the
+# entry fetch translation on every execution, and the in-block store guard is
+# refused because it compares linear pages. Long mode is paging plus REX and
+# sixteen registers, a 64-bit operand size (where MUL needs the IR's
+# double-width multiply), and RIP-relative addressing; it is the one world
+# where a *computed* near transfer is out, because a non-canonical target is a
+# #GP at the transfer that a block cannot deliver. Deliberately **not** here:
+# x87, SSE, real mode, paging on a part whose instruction and data
+# translation buffers are one array (a 386 and a 486), DIV/IDIV, the string
+# primitives, LOCK, segment loads and the far transfers — each ends the block
+# with a terminator that hands the PC back to the interpreter, which stays the
+# oracle (CLAUDE.md, "CPU cores"). It reads the same declarative rows in `isa.rs`
+# that decode, execute and the disassembler read, so there is still one
+# description of the instruction set and not a second decoder. Needs `cpu-x86`
+# for the core and `ir` for the block types; `jit` adds the cached and chained
+# half of the differential harness. Adds no dependencies and is
+# `no_std + alloc`.
+cpu-x86-lift = ["cpu-x86", "rsemu-ir", "rsemu-ir/ir", "rsemu-float", "rsemu-float/float"]
+
+# `jit`'s `jit`, forwarded: the code here names it.
+jit = ["rsemu-jit", "rsemu-jit/jit", "rsemu-ir", "rsemu-ir/ir"]
+
+# `jit`'s `jit-arm64`, forwarded: the code here names it.
+jit-arm64 = ["rsemu-jit", "rsemu-jit/jit-arm64", "jit", "std", "rsemu-ir", "rsemu-ir/ir"]
+
+# `jit`'s `jit-x86`, forwarded: the code here names it.
+jit-x86 = ["rsemu-jit", "rsemu-jit/jit-x86", "jit", "std", "rsemu-ir", "rsemu-ir/ir"]
+
+# Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
+# every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std"]
+
+# `core`'s `test-support`, forwarded: the code here names it.
+test-support = ["rsemu-core/test-support"]
+
+# `core`'s `trace`, forwarded: the code here names it.
+trace = ["rsemu-core/trace"]
+
+# The optional dependency on `rsemu-float`, turned on by the features that need it.
+rsemu-float = ["dep:rsemu-float"]
+
+# The optional dependency on `rsemu-ir`, turned on by the features that need it.
+rsemu-ir = ["dep:rsemu-ir"]
+
+# The optional dependency on `rsemu-jit`, turned on by the features that need it.
+rsemu-jit = ["dep:rsemu-jit"]
+
+[lints.rust]
+# Scoped `#[allow(unsafe_code)]` only in the subsystems rsemu's CLAUDE.md lists.
+unsafe_code       = "deny"
+missing_docs      = "warn"
+unreachable_pub   = "warn"
+
+[lints.clippy]
+# Guest arithmetic wraps by definition, so the intent is spelled out at every
+# site rather than inherited from the build profile.
+arithmetic_side_effects = "allow"
+
+# See rsemu's Cargo.toml: full DWARF makes the test binaries enormous.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

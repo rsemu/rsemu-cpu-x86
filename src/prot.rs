@@ -3947,7 +3947,7 @@ impl Exec<'_> {
         }
         self.require_ring0()?;
         let sys = &mut self.state.sys;
-        core::mem::swap(&mut sys.gs_base, &mut sys.kernel_gs_base);
+        ::core::mem::swap(&mut sys.gs_base, &mut sys.kernel_gs_base);
         sys.seg_mut(seg::GS).base = sys.gs_base;
         Ok(())
     }

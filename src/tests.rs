@@ -11424,13 +11424,13 @@ mod fp {
             };
             // Compare `scaled · 2^k` with 1.
             if k >= 0 {
-                core::cmp::Ordering::Greater
+                ::core::cmp::Ordering::Greater
             } else {
                 scaled.cmp(&(1u128 << (-k)))
             }
         };
-        side(2 * my - 1) != core::cmp::Ordering::Greater
-            && side(2 * my + 1) != core::cmp::Ordering::Less
+        side(2 * my - 1) != ::core::cmp::Ordering::Greater
+            && side(2 * my + 1) != ::core::cmp::Ordering::Less
     }
 
     #[test]

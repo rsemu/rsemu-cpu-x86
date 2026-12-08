@@ -2919,7 +2919,7 @@ impl<'a> Lifter<'a> {
         // exact rather than an approximation of two.
         // A boundary the block may leave at names every flag. See
         // [`Lifter::after_store`].
-        let skip = if core::mem::take(&mut self.after_store) {
+        let skip = if ::core::mem::take(&mut self.after_store) {
             0
         } else {
             self.elidable(f, plan)

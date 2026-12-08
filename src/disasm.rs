@@ -14,7 +14,7 @@
 //! segment written inside the brackets it applies to:
 //!
 //! ```
-//! use rsemu::cpu::x86::disasm::disassemble;
+//! use rsemu_cpu_x86::disasm::disassemble;
 //!
 //! let d = disassemble(0xf000, 0xfff0, &[0x26, 0x03, 0x46, 0xfe]);
 //! assert_eq!(format!("{d}"), "add ax, [es:bp-0x2]");
@@ -24,8 +24,8 @@
 //! An operand size is printed only when nothing else in the instruction fixes
 //! it — `inc word [bx]` needs it, `add ax, [bx]` does not.
 
+use ::core::fmt;
 use alloc::vec::Vec;
-use core::fmt;
 
 use super::isa::{self, Arg, Bits, Class, Fields, Gen, ModRm, Op, Rep, seg};
 

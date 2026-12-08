@@ -176,8 +176,8 @@ struct Access {
     io: bool,
 }
 
-impl core::fmt::Display for Access {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl ::core::fmt::Display for Access {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         write!(
             f,
             "[{}{:05x} {:02x} {}]",
@@ -251,7 +251,7 @@ impl<'a> Parser<'a> {
         while self.bytes.get(self.at).is_some_and(|b| *b != b'"') {
             self.at += 1;
         }
-        let text = core::str::from_utf8(&self.bytes[start..self.at]).unwrap_or("");
+        let text = ::core::str::from_utf8(&self.bytes[start..self.at]).unwrap_or("");
         self.at += 1;
         text
     }
@@ -265,7 +265,7 @@ impl<'a> Parser<'a> {
         while matches!(self.bytes.get(self.at), Some(b'0'..=b'9')) {
             self.at += 1;
         }
-        core::str::from_utf8(&self.bytes[start..self.at])
+        ::core::str::from_utf8(&self.bytes[start..self.at])
             .expect("ascii")
             .parse()
             .expect("integer")
@@ -535,7 +535,7 @@ impl VectorBus {
     fn reset(&self, initial: &[(u32, u8)]) {
         let mut m = self.0.lock();
         let fill = if m.io { 0xff } else { 0x00 };
-        for addr in core::mem::take(&mut m.dirty) {
+        for addr in ::core::mem::take(&mut m.dirty) {
             m.cells[addr as usize] = fill;
         }
         m.log.clear();
@@ -550,7 +550,7 @@ impl VectorBus {
     }
 
     fn take_log(&self) -> Vec<Access> {
-        core::mem::take(&mut self.0.lock().log)
+        ::core::mem::take(&mut self.0.lock().log)
     }
 
     /// Every address written since the last reset, oldest first.

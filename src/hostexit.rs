@@ -11,8 +11,8 @@
 //! and a reset does not clear it, for the reason `ExitingCore::set_exit_mask`
 //! gives: the consumer that armed it is the one still there after a restore.
 
+use ::core::ops::Range;
 use alloc::vec::Vec;
-use core::ops::Range;
 
 use crate::core::exec::{ExitMask, ExitReason};
 

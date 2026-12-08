@@ -140,7 +140,7 @@ fn the_abridged_tag_word_round_trips_through_a_save() {
 
     // Restore the way `FXRSTOR` does: the eight images in `ST(i)` order
     // through the restored `TOP`, then the tags.
-    let images: [F80; 8] = core::array::from_fn(|i| f.raw(i as u8));
+    let images: [F80; 8] = ::core::array::from_fn(|i| f.raw(i as u8));
     let mut g = X87::new();
     g.set_top(f.top());
     for (i, value) in images.into_iter().enumerate() {

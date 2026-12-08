@@ -352,7 +352,7 @@ impl Exec<'_> {
                 // `VPERMQ`, `VPERMPD`).
                 let data = flat(self.vex_read(f, Arg::Wx, false)?);
                 let imm = f.imm as u8;
-                let out = core::array::from_fn(|i| data[usize::from((imm >> (2 * i)) & 3)]);
+                let out = ::core::array::from_fn(|i| data[usize::from((imm >> (2 * i)) & 3)]);
                 self.set_ymm(f.reg_num(), unflat(out), true);
                 Ok(())
             }

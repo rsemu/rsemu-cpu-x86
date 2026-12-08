@@ -63,7 +63,7 @@ fn palignr_shifts_the_concatenation_with_the_source_low() {
     let s = [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908];
     // Shift 4: source bytes 4..15, then destination bytes 0..3.
     let out = bytes(ssse3(Op::PALIGNR, d, s, 16, 4));
-    let want: [u8; 16] = core::array::from_fn(|i| {
+    let want: [u8; 16] = ::core::array::from_fn(|i| {
         let k = i + 4;
         if k < 16 {
             k as u8
@@ -229,14 +229,14 @@ fn phminposuw_finds_the_first_smallest_word() {
 
 #[test]
 fn mpsadbw_slides_the_destination_block_against_a_fixed_source_one() {
-    let d = of_bytes(core::array::from_fn(|i| i as u8));
+    let d = of_bytes(::core::array::from_fn(|i| i as u8));
     let s = of_bytes([0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
     // imm 0: |i + j - 0| summed over j = 4i + 6.
-    let want: [i16; 8] = core::array::from_fn(|i| 4 * i as i16 + 6);
+    let want: [i16; 8] = ::core::array::from_fn(|i| 4 * i as i16 + 6);
     assert_eq!(words(sse41(Op::MPSADBW, d, s, [0, 0], 0)), want);
     // imm 0b101: the destination from byte 4, the source block from
     // byte 4 (all ones): |4 + i + j - 1| summed = 4i + 18.
-    let want: [i16; 8] = core::array::from_fn(|i| 4 * i as i16 + 18);
+    let want: [i16; 8] = ::core::array::from_fn(|i| 4 * i as i16 + 18);
     assert_eq!(words(sse41(Op::MPSADBW, d, s, [0, 0], 0b101)), want);
 }
 

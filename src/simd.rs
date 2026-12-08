@@ -535,9 +535,11 @@ fn implicit_length(v: [u64; 2], words: bool) -> usize {
 /// A result bit per element, widened to an all-ones element per set bit.
 fn expand_mask(result: u16, words: bool) -> [u64; 2] {
     if words {
-        of_words(core::array::from_fn(|i| -i16::from((result >> i) & 1 != 0)))
+        of_words(::core::array::from_fn(|i| {
+            -i16::from((result >> i) & 1 != 0)
+        }))
     } else {
-        of_bytes(core::array::from_fn(|i| {
+        of_bytes(::core::array::from_fn(|i| {
             0u8.wrapping_sub(u8::from((result >> i) & 1 != 0))
         }))
     }
@@ -588,8 +590,8 @@ pub(super) fn pcmpstr(a: [u64; 2], b: [u64; 2], la: usize, lb: usize, imm: u8) -
             (false, false) => i32::from(bytes(v)[i]),
         }
     };
-    let ea: [i32; 16] = core::array::from_fn(|i| if i < n { element(a, i) } else { 0 });
-    let eb: [i32; 16] = core::array::from_fn(|i| if i < n { element(b, i) } else { 0 });
+    let ea: [i32; 16] = ::core::array::from_fn(|i| if i < n { element(a, i) } else { 0 });
+    let eb: [i32; 16] = ::core::array::from_fn(|i| if i < n { element(b, i) } else { 0 });
     let mut res1 = 0u16;
     for j in 0..n {
         let hit = match (imm >> 2) & 3 {
@@ -776,44 +778,46 @@ pub(super) fn sse41(op: Op, dst: [u64; 2], src: [u64; 2], mask: [u64; 2], imm: u
         //    destination ---------------------------------------------------
         Op::PBLENDVB => {
             let m = bytes(mask);
-            of_bytes(core::array::from_fn(|i| {
+            of_bytes(::core::array::from_fn(|i| {
                 if m[i] & 0x80 != 0 { s[i] } else { d[i] }
             }))
         }
         Op::BLENDVPS => {
             let m = dwords(mask);
-            of_dwords(core::array::from_fn(
+            of_dwords(::core::array::from_fn(
                 |i| if m[i] < 0 { sd[i] } else { dd[i] },
             ))
         }
         Op::BLENDVPD => {
-            core::array::from_fn(|i| if (mask[i] as i64) < 0 { src[i] } else { dst[i] })
+            ::core::array::from_fn(|i| if (mask[i] as i64) < 0 { src[i] } else { dst[i] })
         }
-        Op::BLENDPS => of_dwords(core::array::from_fn(|i| {
+        Op::BLENDPS => of_dwords(::core::array::from_fn(|i| {
             if imm & (1 << i) != 0 { sd[i] } else { dd[i] }
         })),
-        Op::BLENDPD => core::array::from_fn(|i| if imm & (1 << i) != 0 { src[i] } else { dst[i] }),
-        Op::PBLENDW => of_words(core::array::from_fn(|i| {
+        Op::BLENDPD => {
+            ::core::array::from_fn(|i| if imm & (1 << i) != 0 { src[i] } else { dst[i] })
+        }
+        Op::PBLENDW => of_words(::core::array::from_fn(|i| {
             if imm & (1 << i) != 0 { sw[i] } else { dw[i] }
         })),
 
         // -- Minimum and maximum, at the widths SSE2 left out ------------
-        Op::PMINSB | Op::PMAXSB => of_bytes(core::array::from_fn(|i| {
+        Op::PMINSB | Op::PMAXSB => of_bytes(::core::array::from_fn(|i| {
             let (a, b) = (d[i] as i8, s[i] as i8);
             (if op == Op::PMINSB { a.min(b) } else { a.max(b) }) as u8
         })),
-        Op::PMINUW | Op::PMAXUW => of_words(core::array::from_fn(|i| {
+        Op::PMINUW | Op::PMAXUW => of_words(::core::array::from_fn(|i| {
             let (a, b) = (dw[i] as u16, sw[i] as u16);
             (if op == Op::PMINUW { a.min(b) } else { a.max(b) }) as i16
         })),
-        Op::PMINSD | Op::PMAXSD => of_dwords(core::array::from_fn(|i| {
+        Op::PMINSD | Op::PMAXSD => of_dwords(::core::array::from_fn(|i| {
             if op == Op::PMINSD {
                 dd[i].min(sd[i])
             } else {
                 dd[i].max(sd[i])
             }
         })),
-        Op::PMINUD | Op::PMAXUD => of_dwords(core::array::from_fn(|i| {
+        Op::PMINUD | Op::PMAXUD => of_dwords(::core::array::from_fn(|i| {
             let (a, b) = (dd[i] as u32, sd[i] as u32);
             (if op == Op::PMINUD { a.min(b) } else { a.max(b) }) as i32
         })),
@@ -824,10 +828,10 @@ pub(super) fn sse41(op: Op, dst: [u64; 2], src: [u64; 2], mask: [u64; 2], imm: u
             (i64::from(dd[0]) * i64::from(sd[0])) as u64,
             (i64::from(dd[2]) * i64::from(sd[2])) as u64,
         ],
-        Op::PMULLD => of_dwords(core::array::from_fn(|i| dd[i].wrapping_mul(sd[i]))),
-        Op::PCMPEQQ => core::array::from_fn(|i| if dst[i] == src[i] { u64::MAX } else { 0 }),
+        Op::PMULLD => of_dwords(::core::array::from_fn(|i| dd[i].wrapping_mul(sd[i]))),
+        Op::PCMPEQQ => ::core::array::from_fn(|i| if dst[i] == src[i] { u64::MAX } else { 0 }),
         // Signed doublewords to unsigned words, destination low.
-        Op::PACKUSDW => of_words(core::array::from_fn(|i| {
+        Op::PACKUSDW => of_words(::core::array::from_fn(|i| {
             let v = if i < 4 { dd[i] } else { sd[i - 4] };
             v.clamp(0, 0xffff) as u16 as i16
         })),
@@ -852,7 +856,7 @@ pub(super) fn sse41(op: Op, dst: [u64; 2], src: [u64; 2], mask: [u64; 2], imm: u
         Op::MPSADBW => {
             let a = 4 * usize::from((imm >> 2) & 1);
             let b = 4 * usize::from(imm & 3);
-            of_words(core::array::from_fn(|i| {
+            of_words(::core::array::from_fn(|i| {
                 (0..4)
                     .map(|j| u16::from(d[a + i + j].abs_diff(s[b + j])))
                     .sum::<u16>() as i16
@@ -975,7 +979,7 @@ fn of_bytes(b: [u8; 16]) -> [u64; 2] {
 /// A register's words as signed values, low first.
 fn words(v: [u64; 2]) -> [i16; 8] {
     let b = bytes(v);
-    core::array::from_fn(|i| i16::from_le_bytes([b[2 * i], b[2 * i + 1]]))
+    ::core::array::from_fn(|i| i16::from_le_bytes([b[2 * i], b[2 * i + 1]]))
 }
 
 /// Eight words back into a register.

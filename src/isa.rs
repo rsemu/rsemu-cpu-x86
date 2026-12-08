@@ -103,7 +103,7 @@
 //! the prefixes, tables A-4 and A-5 for the three-byte maps. No copyleft
 //! emulator was consulted.
 
-use core::fmt;
+use ::core::fmt;
 
 /// Which opcode map a part decodes with.
 ///

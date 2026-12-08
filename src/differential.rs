@@ -785,8 +785,8 @@ pub struct Divergence {
     pub program: String,
 }
 
-impl core::fmt::Display for Divergence {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl ::core::fmt::Display for Divergence {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         write!(f, "{}\n{}", self.what, self.program)
     }
 }

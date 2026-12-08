@@ -1406,7 +1406,7 @@ fn close_bus(exec: &mut Exec<'_>, world: &World, frame: u64, end: Option<u64>, a
 /// exception pushes and a walk's accessed-bit write-back all arrive here.
 fn drain(disp: &mut Dispatcher, bound: &mut Boundary, exec: &mut Exec<'_>) {
     let mut hit = 0usize;
-    if core::mem::take(&mut exec.wrote_over) {
+    if ::core::mem::take(&mut exec.wrote_over) {
         // More distinct pages than the list holds, so it is no longer the
         // whole truth. Unreachable rather than merely unlikely: the widest
         // thing one x86 instruction can do is two page-crossing accesses under
@@ -1478,7 +1478,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         // The first block of a run was admitted by `advance` before this
         // frontend existed, and admitting it twice would translate twice and
         // charge the walk twice.
-        if core::mem::take(&mut self.admitted) {
+        if ::core::mem::take(&mut self.admitted) {
             return Ok(Entry::Ready);
         }
         // Registers live in the host's slots between the blocks of a chain and
@@ -1823,7 +1823,7 @@ impl<'a, 'e> Host<'a, 'e> {
         // -- including this block's own page. [`advance`] throws every
         // translation away when it sees this; leaving the block is what keeps
         // the *running* one from executing past a store it cannot account for.
-        if core::mem::take(&mut self.exec.wrote_over) {
+        if ::core::mem::take(&mut self.exec.wrote_over) {
             self.overflowed = true;
             self.hand_back();
         }

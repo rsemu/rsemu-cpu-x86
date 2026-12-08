@@ -1250,7 +1250,7 @@ impl Exec<'_> {
         pops: u8,
         to_flags: bool,
     ) -> Ex<()> {
-        use core::cmp::Ordering;
+        use ::core::cmp::Ordering;
         let kind = |v: F80| match f80::classify(v) {
             f80::X87Class::Ieee(Category::SignalingNan) => Some(true),
             f80::X87Class::Ieee(Category::QuietNan) => Some(false),
@@ -2038,7 +2038,7 @@ impl Exec<'_> {
 
     /// `UCOMISS`, `COMISS` and their double-precision counterparts.
     fn sse_ordered(&mut self, f: &Fields, op: Op) -> Ex<()> {
-        use core::cmp::Ordering;
+        use ::core::cmp::Ordering;
         let single = matches!(op, Op::UCOMISS | Op::COMISS);
         let signalling = matches!(op, Op::COMISS | Op::COMISD);
         let env = self.state.sse.env();
@@ -2509,7 +2509,7 @@ fn ordered_pair<F: crate::float::Format>(
     b: u64,
     signalling: bool,
     env: Env,
-) -> (Option<core::cmp::Ordering>, Flags) {
+) -> (Option<::core::cmp::Ordering>, Flags) {
     let (a, fa) = compare_operand::<F>(a, env);
     let (b, fb) = compare_operand::<F>(b, env);
     let kind = |v: u64| match binary::classify::<F>(v) {
@@ -2548,7 +2548,7 @@ pub(super) fn predicate<F: crate::float::Format>(
     which: u8,
     env: Env,
 ) -> (bool, Flags) {
-    use core::cmp::Ordering::{Equal, Greater, Less};
+    use ::core::cmp::Ordering::{Equal, Greater, Less};
     let (a, fa) = compare_operand::<F>(a, env);
     let (b, fb) = compare_operand::<F>(b, env);
     let is_nan = |v: u64| {
@@ -3349,8 +3349,8 @@ pub(super) fn packed(op: Op, dst: [u64; 2], src: [u64; 2], imm: u8) -> [u64; 2] 
         // other six combinations arrived with SSE4.1 and are deliberately
         // absent, because a part that answers them without setting the
         // `CPUID` bit is lying about what it is.
-        Op::PMINUB => map_bytes(dst, src, core::cmp::min),
-        Op::PMAXUB => map_bytes(dst, src, core::cmp::max),
+        Op::PMINUB => map_bytes(dst, src, ::core::cmp::min),
+        Op::PMAXUB => map_bytes(dst, src, ::core::cmp::max),
         Op::PMINSW => map_words(dst, src, |a, b| (a as i16).min(b as i16) as u16),
         Op::PMAXSW => map_words(dst, src, |a, b| (a as i16).max(b as i16) as u16),
         // Rounded **up**, which is why the sum is computed one bit wider: the
