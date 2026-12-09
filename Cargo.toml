@@ -3,7 +3,7 @@ name          = "rsemu-cpu-x86"
 version       = "0.1.0"
 edition       = "2024"
 # The floor rsemu holds to (its Cargo.toml says why); CI builds on it.
-rust-version  = "1.91"
+rust-version  = "1.95"
 authors       = ["Karpeles Lab Inc."]
 license       = "MIT"
 description   = "x86 (16/32/64-bit) CPU core for the rsemu emulator"
