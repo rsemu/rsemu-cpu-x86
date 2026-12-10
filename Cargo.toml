@@ -34,13 +34,13 @@ exclude = [
 ]
 
 [dependencies]
-rsemu-float = { version = "0.1", default-features = false, optional = true }
-rsemu-core = { version = "0.1", default-features = false }
-rsemu-ir = { version = "0.1", default-features = false, optional = true }
-rsemu-jit = { version = "0.1", default-features = false, optional = true }
+rsemu-float = { version = "0.2", default-features = false, optional = true }
+rsemu-core = { version = "0.2", default-features = false }
+rsemu-ir = { version = "0.2", default-features = false, optional = true }
+rsemu-jit = { version = "0.2", default-features = false, optional = true }
 
 [dev-dependencies]
-rsemu-core = { version = "0.1", features = ["test-support"] }
+rsemu-core = { version = "0.2", features = ["test-support"] }
 
 [features]
 # `std` is a default feature, as in rsemu: `--no-default-features` is the
