@@ -507,6 +507,48 @@ fn a_core_with_no_io_space_reads_ones() {
     assert_eq!(cpu.regs().rax & 0xff, 0xff);
 }
 
+/// A host that writes a processor's state itself — a level-3 consumer
+/// entering ring 3 directly, with no firmware — through the public API alone.
+///
+/// Without [`X86::complete_reset`] the owed power-on RESET sequence ran on the
+/// first step and put `CS:IP` back at `f000:fff0` with the reset `CS` base,
+/// discarding everything the host had written, and no public method could
+/// clear it: every in-crate harness reached into the session instead.
+#[test]
+fn state_written_after_complete_reset_survives_the_first_step() {
+    let ram = Arc::new(RamStore::new(0x10_0000));
+    let mem = AddressSpace::new("mem", 20);
+    mem.topology()
+        .map(Region::ram("ram", ram.clone()), 0)
+        .unwrap();
+    let cpu = X86::new(Config::I80486);
+    // Before a space is attached nothing can run, and the reset stays owed.
+    assert_eq!(cpu.complete_reset(), 0);
+    assert!(cpu.reset_pending());
+    cpu.attach_space(Arc::new(mem));
+    assert!(cpu.complete_reset() > 0, "the sequence ran and charged");
+    assert!(!cpu.reset_pending());
+    let cycles = cpu.cycles();
+    assert_eq!(cpu.complete_reset(), 0, "and is not owed twice");
+    assert_eq!(cpu.cycles(), cycles, "so a second call charges nothing");
+
+    // inc ax ; hlt — at 0000:0100, in real mode, after the reset.
+    ram.write_u8(0x100, 0x40).unwrap();
+    ram.write_u8(0x101, 0xf4).unwrap();
+    let mut sys = cpu.sys();
+    *sys.seg_mut(super::isa::seg::CS) = super::prot::SegReg::real_code(0);
+    cpu.set_sys(sys);
+    cpu.set_regs(Regs {
+        cs: 0,
+        rip: 0x100,
+        rax: 41,
+        ..Regs::new()
+    });
+    cpu.step();
+    assert_eq!(cpu.regs().rax, 42, "the host's state is the one that ran");
+    assert_eq!(cpu.regs().rip, 0x101);
+}
+
 #[test]
 fn string_moves_follow_the_direction_flag() {
     let m = machine();

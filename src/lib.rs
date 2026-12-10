@@ -3214,6 +3214,25 @@ impl X86 {
         self.session.lock().state.regs
     }
 
+    /// Run the RESET sequence now, if one is still owed, and nothing else.
+    ///
+    /// A core is built with its power-on reset owed — the first
+    /// [`step`](X86::step) runs it — and that sequence loads `CS:IP`, the
+    /// flags, `EDX` and every system register. So a host that writes a state
+    /// of its own with [`set_regs`](X86::set_regs) and
+    /// [`set_sys`](X86::set_sys) *before* the first step has it silently
+    /// replaced by the reset values the moment the core runs. A host that
+    /// builds a processor's state itself rather than letting firmware do it —
+    /// a level-3 consumer putting a core straight into 64-bit ring 3, a test
+    /// vector — calls this first and writes afterwards.
+    ///
+    /// Returns the clocks the sequence charged: zero when none was owed, or
+    /// when no address space is attached yet, in which case nothing ran and
+    /// the reset is still owed — attach the space first.
+    pub fn complete_reset(&self) -> u64 {
+        if self.reset_pending() { self.step() } else { 0 }
+    }
+
     /// Overwrite the register file — a debugger, a test vector, a snapshot.
     ///
     /// The prefetch queue is flushed, because the bytes in it belonged to the
@@ -3222,6 +3241,10 @@ impl X86 {
     /// gets a core that fetches from where it asked; in protected mode they
     /// are **not**, because a selector alone does not say what descriptor was
     /// cached — use [`X86::set_sys`] for that.
+    ///
+    /// On a core whose reset is still owed — a new one — the RESET sequence
+    /// will overwrite this on the first step; see
+    /// [`complete_reset`](X86::complete_reset).
     pub fn set_regs(&self, regs: Regs) {
         let mut session = self.session.lock();
         session.state.regs = regs;
@@ -3250,6 +3273,9 @@ impl X86 {
     /// from `CR3` and the page tables, and keeping stale entries across a
     /// wholesale replacement of the system state is exactly the bug the buffer
     /// exists to hide.
+    ///
+    /// Like [`set_regs`](X86::set_regs), overwritten by a RESET sequence that
+    /// is still owed; see [`complete_reset`](X86::complete_reset).
     pub fn set_sys(&self, sys: prot::Sys) {
         let mut session = self.session.lock();
         session.state.sys = sys;
