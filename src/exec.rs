@@ -93,9 +93,12 @@
 
 use alloc::vec::Vec;
 
+use crate::core::error::BusError;
 use crate::core::exec::{Access as ExitAccess, Exit, ExitReason};
 use crate::core::sched::{Stops, TickCursor};
-use crate::core::space::{AccessCache, AddressSpace, DirectSpan, MemAttrs, Perms, ReadCache};
+use crate::core::space::{
+    AccessCache, AccessPurpose, AddressSpace, DirectSpan, MemAttrs, Perms, ReadCache,
+};
 use crate::core::value::{Endian, Width};
 
 use super::fpu::{Sse, X87};
@@ -1077,6 +1080,18 @@ pub(super) struct Exec<'a> {
     /// leaves the core: latching it is part of *delivering* a page fault, and
     /// a fault the host takes is not delivered.
     pub(super) cr2_entry: u64,
+    /// The address space's refusal of an access this instruction made, when
+    /// the host takes faults ([`ExitReason::FAULT`] in its mask): the first
+    /// one since the instruction began, until the linear-address layer turns
+    /// it into a fault ([`Exec::bus_check`]).
+    ///
+    /// Recorded only for a host that takes faults. A PC has no bus-error
+    /// input and keeps its open-bus model; a level-3 host's address space
+    /// *is* the process's memory map, and its refusal is what a page fault
+    /// is there — a store to a read-only mapping, a fetch from one without
+    /// `PROT_EXEC`, a load from nothing — so it has to stop the instruction
+    /// rather than read `0xff` or drop the store and carry on.
+    refused: Option<BusError>,
     /// Inside a `LOCK`-prefixed instruction (or an implicitly locked
     /// `XCHG`), the last bus read it made, so that the write of the same
     /// location stores only if the location still holds what was read
@@ -1209,6 +1224,7 @@ impl<'a> Exec<'a> {
             exit: None,
             insn_len: 0,
             cr2_entry,
+            refused: None,
             lock_watch: None,
         }
     }
@@ -1236,6 +1252,9 @@ impl<'a> Exec<'a> {
         self.exit = None;
         self.insn_len = 0;
         self.cr2_entry = self.state.sys.cr2;
+        // A refusal no linear access claimed — a page-walk read, a descriptor
+        // fetch — belongs to the instruction that made it, not the next one.
+        self.refused = None;
     }
 
     /// Lend this borrow what the host has armed (`core::exec`, issue #35).
@@ -1887,18 +1906,20 @@ impl<'a> Exec<'a> {
                 self.state.open_bus = (value >> ((size as u32 - 1) * 8)) as u8;
                 value
             }
-            Err(_) => self.open_bus_read(addr, size),
+            Err(error) => self.open_bus_read(addr, size, error),
         }
     }
 
     /// What a read nothing answered returns. No bus-error input exists on
     /// these parts, so the honest model is open bus — and the fault counter
-    /// is how anyone finds out.
+    /// is how anyone finds out. A host that takes faults finds out from the
+    /// fault instead ([`Exec::refused`]).
     #[cold]
     #[inline(never)]
-    fn open_bus_read(&mut self, addr: u64, size: u8) -> u64 {
+    fn open_bus_read(&mut self, addr: u64, size: u8, error: BusError) -> u64 {
         self.state.faults = self.state.faults.wrapping_add(1);
         self.state.last_fault = addr;
+        self.refuse(error);
         let byte = u64::from(self.state.open_bus);
         // The same byte on every lane, for as many lanes as the transfer had.
         byte.wrapping_mul(0x0101_0101_0101_0101) & Self::mask(size)
@@ -1929,16 +1950,61 @@ impl<'a> Exec<'a> {
         // device, a hole or a ROM, the same call (`AccessCache::write`). What
         // a hit skips is the topology guard, a locked exchange to take and a
         // locked add to drop on every store.
-        if self
+        if let Err(error) = self
             .state
             .stores
             .write(self.mem, addr, width, value, self.attrs)
-            .is_err()
         {
-            self.state.faults = self.state.faults.wrapping_add(1);
-            self.state.last_fault = addr;
+            self.refuse_cold(addr, error);
         }
         self.settle();
+    }
+
+    /// A write the address space refused: counted, and recorded for a host
+    /// that takes faults.
+    #[cold]
+    #[inline(never)]
+    fn refuse_cold(&mut self, addr: u64, error: BusError) {
+        self.state.faults = self.state.faults.wrapping_add(1);
+        self.state.last_fault = addr;
+        self.refuse(error);
+    }
+
+    /// Record `error` as this instruction's refusal, if the host takes faults
+    /// and nothing was refused before it.
+    #[cold]
+    fn refuse(&mut self, error: BusError) {
+        if self.refused.is_none() && self.exits(ExitReason::FAULT) {
+            self.refused = Some(error);
+        }
+    }
+
+    /// Turn a refusal of the access just made at linear address `lin` into
+    /// the page fault a host taking faults is told about.
+    ///
+    /// `#PF` because that is what the architecture reports for a linear
+    /// address the processor may not use — and the exit it makes carries the
+    /// address and the kind of access the way every other `#PF` exit does
+    /// ([`Exec::fault_exit`]). The error code says *present* for a refusal on
+    /// permissions ([`BusError::Protected`]) and *not present* for an address
+    /// nothing answers, so a host can tell `SIGSEGV`'s `SEGV_ACCERR` from
+    /// `SEGV_MAPERR` the way a kernel does. The architectural `CR2` is not
+    /// touched: `fault_exit` restores it, as for any `#PF` a host takes.
+    #[inline(always)]
+    fn bus_check(&mut self, lin: u64, access: paging::Access) -> Ex<()> {
+        match self.refused {
+            None => Ok(()),
+            Some(error) => Err(self.bus_fault(lin, access, error)),
+        }
+    }
+
+    /// [`Exec::bus_check`]'s fault, out of line.
+    #[cold]
+    #[inline(never)]
+    fn bus_fault(&mut self, lin: u64, access: paging::Access, error: BusError) -> Fault {
+        self.refused = None;
+        let nx = self.cfg.features.nx && self.state.sys.efer & prot::efer::NXE != 0;
+        self.page_fault(lin, access, error == BusError::Protected, nx)
     }
 
     /// A locked instruction's write of `addr`, if it is of the location the
@@ -2151,13 +2217,17 @@ impl<'a> Exec<'a> {
     fn linear_read_inline(&mut self, lin: u64, size: u8) -> Ex<u64> {
         let user = self.cpl() == 3;
         if !self.state.sys.paging() {
-            return Ok(self.phys_read_inline(lin, size));
+            let value = self.phys_read_inline(lin, size);
+            self.bus_check(lin, paging::Access::data(false, user))?;
+            return Ok(value);
         }
         if Self::crosses_page(lin, size) {
             return self.linear_read_split(lin, size, user);
         }
         let phys = self.translate(lin, false, user)?;
-        Ok(self.phys_read_inline(phys, size))
+        let value = self.phys_read_inline(phys, size);
+        self.bus_check(lin, paging::Access::data(false, user))?;
+        Ok(value)
     }
 
     /// A read that straddles a page boundary: a byte at a time, each
@@ -2169,6 +2239,7 @@ impl<'a> Exec<'a> {
             let addr = self.linear_byte(lin, i);
             let phys = self.translate(addr, false, user)?;
             value |= self.phys_read(phys, 1) << (8 * i);
+            self.bus_check(addr, paging::Access::data(false, user))?;
         }
         Ok(value)
     }
@@ -2215,14 +2286,14 @@ impl<'a> Exec<'a> {
         let user = self.cpl() == 3;
         if !self.state.sys.paging() {
             self.phys_write_inline(lin, size, value);
-            return Ok(());
+            return self.bus_check(lin, paging::Access::data(true, user));
         }
         if Self::crosses_page(lin, size) {
             return self.linear_write_split(lin, size, value, user);
         }
         let phys = self.translate(lin, true, user)?;
         self.phys_write_inline(phys, size, value);
-        Ok(())
+        self.bus_check(lin, paging::Access::data(true, user))
     }
 
     /// A write that straddles a page boundary: every byte translated before
@@ -2236,6 +2307,7 @@ impl<'a> Exec<'a> {
         }
         for i in 0..u64::from(size) {
             self.phys_write(phys[i as usize], 1, (value >> (8 * i)) & 0xff);
+            self.bus_check(self.linear_byte(lin, i), paging::Access::data(true, user))?;
         }
         Ok(())
     }
@@ -2466,17 +2538,21 @@ impl<'a> Exec<'a> {
             }
             prot::linear32(cs.base, offset)
         };
-        if !self.state.sys.paging() {
-            return Ok(self.fetch_code(lin));
-        }
         let user = self.cpl() == 3;
+        if !self.state.sys.paging() {
+            let byte = self.fetch_code(lin);
+            self.bus_check(lin, paging::Access::fetch(user))?;
+            return Ok(byte);
+        }
         // An instruction fetch is where the no-execute bit is consulted, and
         // the only place it is: a data read of the same page is fine.
         let phys = match self.fetch_translation(lin, user) {
             Some(phys) => phys,
             None => self.translate_access(lin, paging::Access::fetch(user))?,
         };
-        Ok(self.fetch_code(phys))
+        let byte = self.fetch_code(phys);
+        self.bus_check(lin, paging::Access::fetch(user))?;
+        Ok(byte)
     }
 
     /// The physical address of a fetch the instruction buffer already holds a
@@ -2517,16 +2593,27 @@ impl<'a> Exec<'a> {
     /// [`FetchWindow`] where the page allows it: the same charge, the same A20
     /// gate, the same open-bus latch, and the same byte, because the window
     /// reads the store the space would have reached.
+    ///
+    /// Made as a **fetch** ([`AccessPurpose::FETCH`]), so a region that
+    /// permits reading and not execution refuses it — `PROT_READ` without
+    /// `PROT_EXEC`, which is what the address space enforces for the other
+    /// cores' fetches too.
     #[inline]
     fn fetch_code(&mut self, addr: u64) -> u8 {
         self.charge(self.variant().bus_clocks());
         let masked = self.masked(addr);
-        let need = self.attrs.read_perm();
-        if let Some(byte) = self.state.fetch.read(self.mem, masked, need) {
+        let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
+        if let Some(byte) = self.state.fetch.read(self.mem, masked, attrs.read_perm()) {
             self.state.open_bus = byte;
             return byte;
         }
-        self.bus_read(addr, 1) as u8
+        match self.state.reads.read(self.mem, masked, Width::U8, attrs) {
+            Ok(value) => {
+                self.state.open_bus = value as u8;
+                value as u8
+            }
+            Err(error) => self.open_bus_read(masked, 1, error) as u8,
+        }
     }
 
     /// Top the prefetch queue up, as the bus interface unit does whenever the
@@ -3055,7 +3142,9 @@ impl<'a> Exec<'a> {
             lin
         };
         let masked = self.masked(phys);
-        let need = self.attrs.read_perm();
+        // A fetch, so the page has to permit execution; one that does not is
+        // left to the general path, which refuses it ([`Exec::fetch_code`]).
+        let need = self.attrs.with_purpose(AccessPurpose::FETCH).read_perm();
         let span = self.state.fetch.span_at(self.mem, masked, need)?;
         let base = masked & (FetchWindow::PAGE - 1);
         // The width the decoder will actually use, which is what the memo is

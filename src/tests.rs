@@ -7414,6 +7414,95 @@ mod long_mode {
 
         // ---- FAULT -------------------------------------------------------
 
+        /// What the address space refuses — a store to a read-only region, a
+        /// fetch from one that may be read but not executed, a load from
+        /// nothing — is a `#PF` exit for a host that takes faults, at the
+        /// instruction, with the address and the kind of access. That is the
+        /// level-3 shape: a user-mode host's address space *is* the process's
+        /// memory map, and its refusal is a `SIGSEGV`, where open bus and a
+        /// dropped store would carry on with a wrong answer. Without `FAULT`
+        /// in the mask the open-bus model a PC has is unchanged.
+        #[test]
+        fn a_refused_access_is_a_page_fault_exit_for_a_host_that_takes_faults() {
+            use crate::core::exec::Access;
+            use crate::core::space::{MemAttrs, Perms, RamStore, Region};
+            use crate::core::value::Width;
+            const RO: u64 = 0x50_0000;
+            const NOEXEC: u64 = 0x60_0000;
+            const NOTHING: u64 = 0x70_0000;
+            let setup = |engine: Engine, code: &[u8]| {
+                let pc = Pc::flat32(engine, code);
+                let space = pc.cpu.space().expect("a memory space");
+                for (base, perms) in [(RO, Perms::READ), (NOEXEC, Perms::RW)] {
+                    let store = Arc::new(RamStore::new(0x1000));
+                    store.write_u8(0, 0x90).unwrap(); // nop
+                    space
+                        .topology()
+                        .map_with_perms(Region::ram("restricted", store), base, perms)
+                        .unwrap();
+                }
+                pc.cpu.set_exit_mask(ExitMask::USER);
+                pc
+            };
+            let le = |a: u64| (a as u32).to_le_bytes();
+            for engine in engines() {
+                // mov [RO], eax ; hlt
+                let mut code = alloc::vec![0xa3];
+                code.extend(le(RO));
+                code.push(0xf4);
+                let pc = setup(engine, &code);
+                let exit = pc.exit(1_000).expect("an exit");
+                assert_eq!(exit.reason, ExitReason::FAULT, "{engine:?}");
+                let detail = FaultDetail::from_detail(exit.detail);
+                assert_eq!(detail.vector, 14, "{engine:?}: #PF");
+                let error = detail.error.expect("#PF has an error code");
+                assert_eq!(error & 0b11, 0b11, "{engine:?}: present, write");
+                assert_eq!((exit.address, exit.access), (RO, Access::Write));
+                assert_eq!(exit.pc, at::CODE0, "{engine:?}: at the store");
+                assert_eq!(pc.cpu.regs().rip, at::CODE0, "and resumable there");
+                let space = pc.cpu.space().unwrap();
+                assert_eq!(
+                    space.read(RO, Width::U8, MemAttrs::DEFAULT).unwrap(),
+                    0x90,
+                    "{engine:?}: the refused store changed nothing"
+                );
+
+                // mov eax, [NOTHING] ; hlt
+                let mut code = alloc::vec![0xa1];
+                code.extend(le(NOTHING));
+                code.push(0xf4);
+                let pc = setup(engine, &code);
+                let exit = pc.exit(1_000).expect("an exit");
+                let detail = FaultDetail::from_detail(exit.detail);
+                assert_eq!(detail.vector, 14, "{engine:?}");
+                assert_eq!(detail.error.unwrap() & 0b11, 0, "not present, read");
+                assert_eq!((exit.address, exit.access), (NOTHING, Access::Read));
+
+                // mov eax, NOEXEC ; jmp eax — the jump is fine, the fetch at
+                // its target is not.
+                let mut code = alloc::vec![0xb8];
+                code.extend(le(NOEXEC));
+                code.extend([0xff, 0xe0]);
+                let pc = setup(engine, &code);
+                let exit = pc.exit(1_000).expect("an exit");
+                assert_eq!(exit.reason, ExitReason::FAULT, "{engine:?}");
+                assert_eq!(FaultDetail::from_detail(exit.detail).vector, 14);
+                assert_eq!((exit.address, exit.access), (NOEXEC, Access::Execute));
+                assert_eq!(exit.pc, NOEXEC, "{engine:?}");
+
+                // The same store with `FAULT` not in the mask: dropped, and
+                // the program carries on to its `hlt`, as on a PC.
+                let mut code = alloc::vec![0xa3];
+                code.extend(le(RO));
+                code.push(0xf4);
+                let pc = setup(engine, &code);
+                pc.cpu
+                    .set_exit_mask(ExitMask::NONE.with(ExitReason::SYSCALL));
+                assert!(pc.exit(1_000).is_none(), "{engine:?}");
+                assert!(pc.cpu.is_halted(), "{engine:?}");
+            }
+        }
+
         /// Every engine counts a fault it delivers into the guest exactly as
         /// the interpreter does, and none counts one the exit mask hands to
         /// the host — nor an `INT n` the host selected — because the guest

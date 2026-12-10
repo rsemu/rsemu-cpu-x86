@@ -1539,6 +1539,15 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         let frame = self.at.frame;
         let paged = self.at.world.origin.paged();
         let breaks = self.breaks;
+        // The bytes come out with `MemAttrs::DEBUG`, which never asks the
+        // mapping for `Perms::EXEC` — so whether they may be *fetched* is
+        // asked separately, as the RISC-V and AArch64 lifters ask it
+        // (`jit::executable_run`), and a byte the interpreter's fetch would be
+        // refused ends the block there: the interpreter then stands on that
+        // instruction and raises what it raises. Memoised over the run one
+        // probe covers. Empty to start, so the first byte probes.
+        let mut run = (1u64, 0u64);
+        let mut refused = false;
         let mut src = |addr: u64| {
             if addr & !PAGE_MASK != page {
                 return None;
@@ -1553,6 +1562,15 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
             } else {
                 addr
             };
+            if at < run.0 || at >= run.1 {
+                match crate::jit::executable_run(space, at) {
+                    Some(r) if at >= r.0 && at < r.1 => run = r,
+                    _ => {
+                        refused = true;
+                        return None;
+                    }
+                }
+            }
             space.read(at, Width::U8, attrs).ok().map(|v| v as u8)
         };
         let lifted = lift::lift(&self.at.world, pc, &mut src, MAX_INSNS, SHAPE, SMC, FLAGS)?;
@@ -1563,7 +1581,12 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         }
         // A lift that produced nothing is remembered, which is what sends the
         // next pass straight to the interpreter instead of back through here.
-        if lifted.insns == 0 {
+        //
+        // Except one the bus refused, for the reason the RISC-V lifter gives:
+        // the only thing that clears the memo is a store into a lifted page,
+        // so an entry written here would outlive the retopology that granted
+        // `Perms::EXEC` and pin the address to the interpreter for good.
+        if lifted.insns == 0 && !refused {
             self.bound.unlifted.note(pc, self.at.key);
         }
         Ok(Translation {

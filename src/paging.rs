@@ -1181,7 +1181,13 @@ impl Exec<'_> {
     }
 
     /// Latch `CR2` and build the page fault for a refused access.
-    fn page_fault(&mut self, linear: u64, access: Access, present: bool, nx: bool) -> Fault {
+    pub(super) fn page_fault(
+        &mut self,
+        linear: u64,
+        access: Access,
+        present: bool,
+        nx: bool,
+    ) -> Fault {
         self.state.sys.cr2 = linear;
         let mut code = fault_code(present, access.write, access.user);
         // The instruction-fetch bit exists only where execute-disable does;
