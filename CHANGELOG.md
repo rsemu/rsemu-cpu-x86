@@ -10,6 +10,17 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.0](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.1.0...v0.2.0) - 2026-12-11
+
+### Fixed
+
+- *(cpu-x86)* report what the address space refuses as a #PF exit
+- *(cpu-x86)* let a host settle the owed reset before writing its own state
+
+### Other
+
+- start the 0.2 series with rsemu-core 0.2
+- ask for every rsemu crate at 0.2
 ## [0.1.0](https://github.com/rsemu/rsemu-cpu-x86/releases/tag/v0.1.0) - 2026-12-09
 
 ### Added
