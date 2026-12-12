@@ -10,6 +10,17 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.2.1](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.2.0...v0.2.1) - 2026-12-12
+
+### Other
+
+- run the bus-lock and single-copy suites on wasm32-wasip1-threads
+- point links that left with the split at their homes
+- move the x86 engine, lift, bus-lock and memory-model tests from rsemu
+- run the translated engine's tests on a native aarch64 runner
+- point x86_dispatch's --apic note at rsemu-dev-pc's x86_apic_dispatch
+- point the usage snippet at the 0.2 series
+- move the x86_dispatch bench here from rsemu
 ## [0.2.0](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.1.0...v0.2.0) - 2026-12-11
 
 ### Fixed
