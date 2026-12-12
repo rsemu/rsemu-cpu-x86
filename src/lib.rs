@@ -894,6 +894,18 @@ pub struct Features {
     /// built to do the same thing twice hands out is entropy, whichever
     /// instruction asked. Requires [`extras_486`](Features::extras_486).
     pub rdseed: bool,
+    /// `RDPID` (`F3 0F C7 /7`, register form), and
+    /// `CPUID.(EAX=07H,ECX=0):ECX[22]`: `IA32_TSC_AUX` into a general
+    /// register, thirty-two bits wide outside 64-bit mode and sixty-four in
+    /// it, whatever `66` or `REX.W` say (*Intel SDM* volume 2, `RDPID`).
+    ///
+    /// The processor-identity half of [`rdtscp`](Features::rdtscp) without
+    /// the counter, and unlike it not gated by `CR4.TSD` — which is what
+    /// lets an operating system's user-space `getcpu` read the number its
+    /// kernel left in `IA32_TSC_AUX` with one unprivileged instruction.
+    /// Requires `rdtscp`: the register it reads is that feature's, and no
+    /// part has shipped one without the other.
+    pub rdpid: bool,
 }
 
 impl Features {
@@ -939,6 +951,7 @@ impl Features {
         rdtscp: false,
         rdrand: false,
         rdseed: false,
+        rdpid: false,
     };
 
     /// What an 80486DX has: the 486 additions and an on-die x87 unit.
@@ -1010,6 +1023,7 @@ impl Features {
         rdtscp: false,
         rdrand: false,
         rdseed: false,
+        rdpid: false,
     };
 
     /// The x86-64-v2 micro-architecture level: the baseline plus
@@ -1162,6 +1176,10 @@ impl Features {
         if self.fsgsbase && !self.long {
             // The instructions exist only in 64-bit mode.
             return missing("long", "fsgsbase");
+        }
+        if self.rdpid && !self.rdtscp {
+            // `IA32_TSC_AUX` is `RDTSCP`'s register; see `Features::rdpid`.
+            return missing("rdtscp", "rdpid");
         }
         if self.rdtscp && !(self.long && self.msr) {
             // `CPUID.80000001H` is answered only for a long-mode part, and
@@ -3243,6 +3261,7 @@ impl X86 {
             "rdtscp",
             "rdrand",
             "rdseed",
+            "rdpid",
         ] {
             let Some(on) = r.optional::<bool>(name)? else {
                 continue;
@@ -3287,6 +3306,7 @@ impl X86 {
                 "rdtscp" => features.rdtscp = on,
                 "rdrand" => features.rdrand = on,
                 "rdseed" => features.rdseed = on,
+                "rdpid" => features.rdpid = on,
                 _ => features.movbe = on,
             }
         }
@@ -4940,6 +4960,12 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Bool,
             required: false,
             summary: "override the preset: RDSEED, from the same generator as RDRAND",
+        },
+        PropertySpec {
+            name: "rdpid",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "override the preset: RDPID, IA32_TSC_AUX unprivileged (needs rdtscp)",
         },
         PropertySpec {
             name: "seed",

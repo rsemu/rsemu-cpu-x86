@@ -6,9 +6,13 @@
 //! 21-53 and 21-54 for the two leaves, volume 3B §20.17 for the counter and
 //! §22.7.3 for how software turns leaf `15h` into a frequency.
 
-use super::long_mode::{cpuid64, run64_on};
+use super::long_mode::{cpuid64, faults64, la, run64_on};
 use super::*;
 use crate::core::props::Props;
+use crate::cpu::x86::prot::msr;
+
+/// `#UD`.
+const UD: u64 = 6;
 
 /// `CPUID` executed by a 64-bit guest on a core built from `config`:
 /// `[EAX, EBX, ECX, EDX]`.
@@ -211,4 +215,93 @@ fn the_tsc_hz_property() {
     ] {
         assert!(X86::from_props(&p).is_err(), "{why}");
     }
+}
+// ---- RDPID -------------------------------------------------------------------
+
+/// `RDPID` reads `IA32_TSC_AUX` into a register at the mode's width, whatever
+/// the operand-size prefixes say, and `CPUID.07H.0:ECX[22]` reports it.
+#[test]
+fn rdpid_reads_tsc_aux() {
+    let features = Features {
+        rdpid: true,
+        ..Features::X86_64_V3
+    };
+    assert_ne!(
+        cpuid64(features, 7, 0).2 & (1 << 22),
+        0,
+        "CPUID.07H.00H:ECX.RDPID"
+    );
+    assert_eq!(cpuid64(Features::X86_64_V3, 7, 0).2 & (1 << 22), 0);
+
+    // wrmsr IA32_TSC_AUX, 0x1234_5678 ; mov rax, -1 ; mov r9, -1 ;
+    // rdpid rax ; 66 rdpid r9 (REX.B, the prefix ignored) ; hlt
+    let mut code = alloc::vec![0xb9];
+    code.extend_from_slice(&msr::TSC_AUX.to_le_bytes());
+    code.extend_from_slice(&[0xb8, 0x78, 0x56, 0x34, 0x12, 0x31, 0xd2, 0x0f, 0x30]);
+    code.extend_from_slice(&[0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff]); // mov rax, -1
+    code.extend_from_slice(&[0x49, 0xc7, 0xc1, 0xff, 0xff, 0xff, 0xff]); // mov r9, -1
+    code.extend_from_slice(&[0xf3, 0x0f, 0xc7, 0xf8]); // rdpid rax
+    code.extend_from_slice(&[0x66, 0xf3, 0x41, 0x0f, 0xc7, 0xf9]); // rdpid r9, with 66
+    code.push(0xf4);
+    let pc = run64_on(Pc::with_features(Variant::X86_64, features), 0, &code);
+    let r = pc.regs();
+    assert_eq!(r.rax, 0x1234_5678, "all sixty-four bits written");
+    assert_eq!(r.r[1], 0x1234_5678, "and a 66 does not narrow it");
+    assert_eq!(r.rip, la::CODE64 + code.len() as u64, "ran to the hlt");
+
+    // Without the feature it is `#UD`, and `F2` in front is `#UD` either way.
+    faults64(Features::X86_64_V3, UD, &[0xf3, 0x0f, 0xc7, 0xf8]);
+    faults64(features, UD, &[0xf2, 0x0f, 0xc7, 0xf8]);
+    // A memory operand is not an encoding of it.
+    faults64(features, UD, &[0xf3, 0x0f, 0xc7, 0x38]);
+}
+
+/// The decoder and the disassembler agree on it.
+#[test]
+fn rdpid_decodes_and_disassembles() {
+    use crate::cpu::x86::isa::{Bits, Gen, decode_stream_as};
+    let decode = |bits: Bits, bytes: &[u8]| {
+        let mut at = 0usize;
+        decode_stream_as(Gen::I386, bits, &mut || {
+            let b = bytes.get(at).copied();
+            at += 1;
+            b
+        })
+    };
+    let f = decode(Bits::B64, &[0xf3, 0x0f, 0xc7, 0xf8]);
+    assert_eq!(f.insn.op, Op::RDPID);
+    assert_eq!(f.opsize, 8, "r64 in 64-bit mode");
+    let f = decode(Bits::B64, &[0x66, 0xf3, 0x0f, 0xc7, 0xf8]);
+    assert_eq!(f.opsize, 8, "the 66 does not narrow it");
+    let f = decode(Bits::B32, &[0x66, 0xf3, 0x0f, 0xc7, 0xf8]);
+    assert_eq!(f.opsize, 4, "r32 elsewhere");
+    assert_eq!(decode(Bits::B64, &[0x0f, 0xc7, 0xf8]).insn.op, Op::RDSEED);
+
+    let listing = |bits: Bits, bytes: &[u8]| {
+        let d = crate::cpu::x86::disasm::disassemble_as(Gen::I386, bits, 0, 0x1000, bytes);
+        alloc::format!("{d}")
+    };
+    assert_eq!(listing(Bits::B64, &[0xf3, 0x0f, 0xc7, 0xf8]), "rdpid rax");
+    assert_eq!(
+        listing(Bits::B64, &[0x66, 0xf3, 0x41, 0x0f, 0xc7, 0xf9]),
+        "rdpid r9"
+    );
+    assert_eq!(listing(Bits::B32, &[0xf3, 0x0f, 0xc7, 0xfb]), "rdpid ebx");
+}
+
+/// A machine file turns it on by name, beside the `RDTSCP` it needs.
+#[test]
+fn the_rdpid_property_needs_rdtscp() {
+    let cpu = X86::from_props(
+        &Props::new()
+            .with("variant", "x86-64")
+            .with("level", "v3")
+            .with("rdpid", true),
+    )
+    .expect("v3 has RDTSCP");
+    assert!(cpu.config().features.rdpid);
+    assert!(
+        X86::from_props(&Props::new().with("variant", "x86-64").with("rdpid", true),).is_err(),
+        "the v1 preset has no RDTSCP, so no IA32_TSC_AUX to read"
+    );
 }

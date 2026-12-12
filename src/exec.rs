@@ -3859,6 +3859,7 @@ impl<'a> Exec<'a> {
                 self.segment_base(f, insn.op)?;
             }
             Op::RDRAND | Op::RDSEED => self.random_number(f, insn.op)?,
+            Op::RDPID => self.rdpid(f)?,
             // With the host taking system calls, `SYSCALL` is the host's
             // entry point rather than the kernel's: none of `LSTAR`, `STAR`,
             // `RCX`, `R11`, `RFLAGS`, `CS` or `SS` is touched — and nor is the
@@ -5657,6 +5658,20 @@ impl<'a> Exec<'a> {
         Ok(())
     }
 
+    /// `RDPID`: `IA32_TSC_AUX` into a register at the width the decoder
+    /// settled — the mode's (*Intel SDM* volume 2, `RDPID`). The register's
+    /// upper half is reserved and always zero, so the sixty-four-bit form
+    /// zero-extends. `#UD` without [`Features::rdpid`](super::Features::rdpid)
+    /// and nowhere else: unlike `RDTSC` and `RDTSCP` it is not subject to
+    /// `CR4.TSD`, whose subject is the counter.
+    fn rdpid(&mut self, f: &Fields) -> Ex<()> {
+        if !self.cfg.features.rdpid {
+            return Err(Fault::bare(VEC_UD));
+        }
+        let aux = self.state.sys.tsc_aux & Self::mask(f.opsize);
+        self.write_arg(f, f.insn.dst, f.opsize, aux)
+    }
+
     // -----------------------------------------------------------------
     // CPUID
     // -----------------------------------------------------------------
@@ -6018,8 +6033,11 @@ pub(super) fn cpuid_leaf(
 /// leaves 1 and `8000_0001`.)
 pub(super) fn structured_extended(features: super::Features) -> (u32, u32, u32) {
     let mut ebx: u32 = 0;
-    let ecx: u32 = 0;
+    let mut ecx: u32 = 0;
     let edx: u32 = 0;
+    if features.rdpid {
+        ecx |= 1 << 22; // RDPID
+    }
     if features.bmi1 {
         ebx |= 1 << 3; // BMI1
     }

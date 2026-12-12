@@ -1071,6 +1071,7 @@ const LOWERCASE: &[(&str, &str)] = &[
     ("RDRAND", "rdrand"),
     ("RDSEED", "rdseed"),
     ("RDTSCP", "rdtscp"),
+    ("RDPID", "rdpid"),
     // The x87 unit.
     ("F2XM1", "f2xm1"),
     ("FABS", "fabs"),
@@ -1767,6 +1768,7 @@ define_ops! {
     RDRAND = "read a random number into a general register, CF set when valid",
     RDSEED = "read a random seed into a general register, CF set when valid",
     RDTSCP = "read the time-stamp counter into EDX:EAX and IA32_TSC_AUX into ECX",
+    RDPID = "read IA32_TSC_AUX into a general register",
 
     // ---- x87 -------------------------------------------------------------
     F2XM1 = "replace ST(0) with 2 to the ST(0), minus one",
@@ -5309,14 +5311,22 @@ pub static GROUP9: [Insn; 8] = {
 /// `RDSEED` pages).
 ///
 /// Both are written `NFx 0F C7 /n`: an `F2` or `F3` in front is not allowed,
-/// and the decoder makes that `#UD` ([`decode_stream_as`]). `F3 0F C7 /7` is
-/// `RDPID`, which this core does not have.
+/// and the decoder makes that `#UD` ([`decode_stream_as`]) — except `F3 /7`,
+/// which is [`RDPID`](GROUP9_RDPID).
 pub static GROUP9_REG: [Insn; 8] = {
     let mut t = [UNASSIGNED; 8];
     t[6] = Insn::new(Op::RDRAND, Arg::Ev, Arg::None, Grp::None, Class::Documented);
     t[7] = Insn::new(Op::RDSEED, Arg::Ev, Arg::None, Grp::None, Class::Documented);
     t
 };
+
+/// `F3 0F C7 /7` with `mod == 11`: `RDPID`, `IA32_TSC_AUX` into the register
+/// the r/m field names. Its width is the mode's, not the operand size's —
+/// thirty-two bits, or sixty-four in 64-bit mode, with `66` and `REX.W`
+/// ignored (*Intel SDM* volume 2, `RDPID`) — which [`decode_stream_as`]
+/// settles once the mode is known.
+pub static GROUP9_RDPID: Insn =
+    Insn::new(Op::RDPID, Arg::Ev, Arg::None, Grp::None, Class::Documented);
 
 /// `0F 01 /7` with `mod == 11`, indexed by the ModRM **r/m** field: `SWAPGS`
 /// at `F8` and `RDTSCP` at `F9` (*Intel SDM* volume 2 table A-6, group 7).
@@ -6892,8 +6902,11 @@ where
             // [`resolve_group15`].
             Grp::Grp15 => resolve_group15(f.mandatory, modrm),
             // `RDRAND` and `RDSEED` are `NFx`: an `F2` or `F3` in front is
-            // `#UD` (and `F3 /7`, `RDPID`, is not here). The memory forms
-            // keep their old reading, where a repeat prefix is ignored.
+            // `#UD` — but `F3 /7` is `RDPID`. The memory forms keep their old
+            // reading, where a repeat prefix is ignored.
+            Grp::Grp9 if modrm.md == 3 && f.mandatory == Mandatory::PF3 && modrm.reg & 7 == 7 => {
+                GROUP9_RDPID
+            }
             Grp::Grp9
                 if modrm.md == 3 && matches!(f.mandatory, Mandatory::PF3 | Mandatory::PF2) =>
             {
@@ -6984,6 +6997,10 @@ where
         } else if insn.op.default_64() && f.opsize == 4 {
             f.opsize = 8;
         }
+    }
+    if insn.op == Op::RDPID {
+        // The mode's width, whatever the prefixes said; see [`GROUP9_RDPID`].
+        f.opsize = if bits.is_64() { 8 } else { 4 };
     }
 
     let osz = f.opsize;
