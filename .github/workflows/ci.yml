@@ -22,4 +22,11 @@ jobs:
       # aarch64-jit workflow, whose --lib filter matched nothing once the
       # engine left rsemu.
       arm64-tests: cargo test --release --all-features --lib engine
+      # LOCKed read-modify-writes and single-copy atomicity, two cores on two
+      # host threads, executed on the threaded wasm target, where core::sync's
+      # wasm backend runs. Moved from rsemu's wasm-threads job with the tests.
+      wasm-threads-tests: |
+        cargo test --no-default-features \
+          --features std,cpu-x86,rsemu-core/wasm-threads \
+          --test x86_bus_lock --test smp_single_copy_atomicity -- --test-threads=1
 
