@@ -1,0 +1,57 @@
+# The fuzz harness is its own crate, deliberately detached from the parent.
+#
+# `[workspace]` below is not decoration: the parent `Cargo.toml` has no
+# `[workspace]` section, so without this line cargo would walk up, find
+# `rsemu-cpu-x86`, and pull `libfuzzer-sys` into its dependency graph, which would
+# break the dependency-policy check for a package that is not even part of the
+# product. The parent's `exclude` keeps this directory out of the published
+# crate. This is the one place in the repository where an external dependency
+# is acceptable: nothing here ships.
+#
+# These targets came from rsemu's own `fuzz/` when the families split
+# (rsemu's docs/split/design.md §1.3, the `fuzz/` row).
+[workspace]
+
+[package]
+name        = "rsemu-cpu-x86-fuzz"
+version     = "0.0.0"
+edition     = "2024"
+authors     = ["Karpeles Lab Inc."]
+license     = "MIT"
+description = "cargo-fuzz targets for rsemu-cpu-x86."
+publish     = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+# Structured input is hand-decoded from the raw byte stream, so no `arbitrary`
+# derive dependency is needed, which also keeps the corpus stable across
+# `arbitrary` versions: a derive change silently reinterprets every seed.
+[dependencies.rsemu-cpu-x86]
+path             = ".."
+default-features = false
+features         = ["std", "cpu-x86-lift", "jit"]
+
+[dependencies.rsemu-core]
+version          = "0.2"
+default-features = false
+features         = ["std"]
+
+# Each `[[bin]]` is a separate fuzz target. Per cargo-fuzz convention they live
+# under fuzz_targets/.
+
+# The same question for the *second* frontend, where the two things RISC-V
+# could not exercise live: six condition flags that nearly every arithmetic
+# instruction writes and almost nothing reads, and self-modifying code, which
+# x86 makes architectural rather than optional. The comparison adds `EFLAGS`
+# whole to the columns the RISC-V target compares, because a flag the frontend
+# elided wrongly is invisible in a register file.
+[[bin]]
+name  = "x86_lift"
+path  = "fuzz_targets/x86_lift.rs"
+test  = false
+doc   = false
+bench = false
