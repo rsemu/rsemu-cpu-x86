@@ -5,7 +5,87 @@
 //! what an x86-64 part did when the same bytes ran natively (each such
 //! measurement says so where it is used).
 
+use super::long_mode::{la, run64_on};
 use super::*;
+use crate::cpu::x86::prot::cr4;
+
+/// `#UD`.
+const UD: u64 = 6;
+
+// ---- Group 15 under a mandatory prefix --------------------------------------
+
+/// Every group-15 form with a `66`, `F2` or `F3` in front decodes as
+/// undefined, and `REX.W` — not a mandatory prefix — changes nothing.
+///
+/// Against what an x86-64 part did with the same bytes, run natively on the
+/// host this was written on: every prefixed memory form but `66 /6` and
+/// `66 /7` (`CLWB` and `CLFLUSHOPT`, which it has and this core does not)
+/// raised `SIGILL` and wrote nothing, as did every prefixed fence.
+#[test]
+fn group_15_with_a_mandatory_prefix_is_not_the_unprefixed_instruction() {
+    use crate::cpu::x86::isa::{Bits, Gen, decode_stream_as};
+    let decode = |bytes: &[u8]| {
+        let mut at = 0usize;
+        decode_stream_as(Gen::I386, Bits::B64, &mut || {
+            let b = bytes.get(at).copied();
+            at += 1;
+            b
+        })
+        .insn
+        .op
+    };
+    let unprefixed = [
+        Op::FXSAVE,
+        Op::FXRSTOR,
+        Op::LDMXCSR,
+        Op::STMXCSR,
+        Op::XSAVE,
+        Op::XRSTOR,
+        Op::XSAVEOPT,
+        Op::UD,
+    ];
+    for (ext, want) in unprefixed.into_iter().enumerate() {
+        let modrm = (ext as u8) << 3;
+        assert_eq!(decode(&[0x0f, 0xae, modrm]), want, "NP /{ext}");
+        assert_eq!(decode(&[0x48, 0x0f, 0xae, modrm]), want, "REX.W /{ext}");
+        for prefix in [0x66, 0xf3, 0xf2] {
+            assert_eq!(
+                decode(&[prefix, 0x0f, 0xae, modrm]),
+                Op::UD,
+                "{prefix:02x} /{ext}"
+            );
+            assert_eq!(
+                decode(&[prefix, 0x0f, 0xae, 0xc0 | modrm]),
+                Op::UD,
+                "{prefix:02x} reg /{ext}"
+            );
+        }
+    }
+    assert_eq!(decode(&[0x0f, 0xae, 0xf0]), Op::MFENCE);
+}
+
+/// `66 0F AE /6` is `CLWB`, which this core does not have: `#UD`, and not
+/// the 512-byte-and-more `XSAVEOPT` store it used to be decoded as.
+#[test]
+fn clwb_is_not_xsaveopt() {
+    let pc = Pc::with_features(Variant::X86_64, Features::X86_64_V3);
+    for i in 0..1024 {
+        pc.write(la::MARK + i, &[0x5a]);
+    }
+    pc.idt64(UD, 0x18, la::HANDLER);
+    pc.write(la::HANDLER, &[0xf4]);
+    // mov rax, MARK ; clwb [rax] ; hlt
+    let mut code = alloc::vec![0x48, 0xb8];
+    code.extend_from_slice(&la::MARK.to_le_bytes());
+    code.extend_from_slice(&[0x66, 0x0f, 0xae, 0x30, 0xf4]);
+    let pc = run64_on(pc, cr4::OSFXSR | cr4::OSXSAVE, &code);
+    assert_eq!(pc.regs().rip, la::HANDLER + 1, "#UD");
+    assert!(
+        (0..1024).all(|i| pc.ram.read_u8(la::MARK + i).unwrap() == 0x5a),
+        "nothing was stored"
+    );
+}
+
 
 // ---- DAA and DAS ------------------------------------------------------------
 

@@ -5393,6 +5393,31 @@ pub static GROUP15: [Insn; 8] = [
     UNASSIGNED,
 ];
 
+/// Group 15 under a mandatory prefix: the one group whose prefixed forms are
+/// different instructions rather than the unprefixed ones at another operand
+/// size, so [`decode_stream_as`] sends it here before [`resolve_modrm`].
+///
+/// The SDM writes every member this core has `NP 0F AE /n` — a `66`, `F2` or
+/// `F3` "not allowed", either `#UD` or a different instruction (*Intel SDM*
+/// volume 2 table A-6, group 15) — and the different instructions are
+/// `CLWB` (`66 /6`), `CLFLUSHOPT` (`66 /7`), the FSGSBASE four (`F3 /0`-`/3`,
+/// register forms) and a handful more, none of which this core has. So with a
+/// prefix every form is undefined. Silicon agrees: on the host this was
+/// written on, an x86-64 part, `66 0F AE /0` through `/5`, every `F2` and
+/// `F3` memory form and every prefixed fence raised `#UD` (`SIGILL`) and
+/// wrote nothing. Treating the prefix as an operand-size override instead,
+/// as this decoder did, made `CLWB` execute as `XSAVEOPT` and store 512 bytes
+/// and more over the line it was meant to write back.
+#[must_use]
+pub const fn resolve_group15(prefix: Mandatory, modrm: ModRm) -> Insn {
+    let idx = (modrm.reg & 7) as usize;
+    match (prefix, modrm.md == 3) {
+        (Mandatory::None, true) => GROUP15_REG[idx],
+        (Mandatory::None, false) => GROUP15[idx],
+        _ => UNASSIGNED,
+    }
+}
+
 /// `0F AE` with `mod == 11`: the three fences.
 ///
 /// One core with one bus has nothing to reorder, so each of these is a
@@ -6731,7 +6756,13 @@ where
         };
         let modrm = ModRm::new(byte);
         f.modrm = Some(modrm);
-        insn = resolve_modrm(map, insn, f.opcode, f.two_byte, modrm);
+        insn = match insn.group {
+            // Group 15's prefixed forms are other instructions, not the
+            // unprefixed ones at another operand size; see
+            // [`resolve_group15`].
+            Grp::Grp15 => resolve_group15(f.mandatory, modrm),
+            _ => resolve_modrm(map, insn, f.opcode, f.two_byte, modrm),
+        };
         if bits.is_64() {
             insn = insn.in_long();
         }

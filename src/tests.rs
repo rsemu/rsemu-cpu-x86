@@ -5074,23 +5074,23 @@ mod long_mode {
     /// Where the long-mode tests put their page tables and their code.
     ///
     /// Above the `at::` block so the two cannot collide.
-    mod la {
+    pub(super) mod la {
         /// The four-level table's root.
-        pub(super) const PML4: u64 = 0x1_0000;
+        pub(crate) const PML4: u64 = 0x1_0000;
         /// The page-directory-pointer table.
-        pub(super) const PDPT: u64 = 0x1_1000;
+        pub(crate) const PDPT: u64 = 0x1_1000;
         /// The page directory.
-        pub(super) const PD: u64 = 0x1_2000;
+        pub(crate) const PD: u64 = 0x1_2000;
         /// A page table, where a test wants 4 KiB granularity.
-        pub(super) const PT: u64 = 0x1_4000;
+        pub(crate) const PT: u64 = 0x1_4000;
         /// Where the 64-bit half of a program starts.
-        pub(super) const CODE64: u64 = 0x2_0000;
+        pub(crate) const CODE64: u64 = 0x2_0000;
         /// Where a 64-bit fault or interrupt handler starts.
-        pub(super) const HANDLER: u64 = 0x2_9000;
+        pub(crate) const HANDLER: u64 = 0x2_9000;
         /// A second handler, for a test that needs two.
-        pub(super) const HANDLER2: u64 = 0x2_a000;
+        pub(crate) const HANDLER2: u64 = 0x2_a000;
         /// Scratch for a 64-bit program to store into.
-        pub(super) const MARK: u64 = 0x2_8000;
+        pub(crate) const MARK: u64 = 0x2_8000;
     }
 
     /// A 64-bit code segment: `L` set, `D` clear.
@@ -5125,7 +5125,7 @@ mod long_mode {
         /// Bytes 0-1 and 6-7 are the offset's low thirty-two bits split around
         /// the selector and the access byte, exactly as a 32-bit gate does it;
         /// bytes 8-11 are the offset's top half, and bytes 12-15 are reserved.
-        fn idt64(&self, vector: u64, selector: u16, offset: u64) {
+        pub(super) fn idt64(&self, vector: u64, selector: u16, offset: u64) {
             let base = at::IDT + vector * 16;
             let low = (offset as u32 & 0xffff) | (u32::from(selector) << 16);
             let high = (offset as u32 & 0xffff_0000)
