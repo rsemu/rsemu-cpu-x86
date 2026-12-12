@@ -250,7 +250,7 @@
 //!   uses, `lock addl $0, -4(%rsp)` being what an x86-64 Linux emits for it.
 //!
 //!   Where the line is drawn and why is
-//!   [`core::space::BusLock`](crate::core::space::BusLock)'s "What it does not
+//!   [`core::space::BusLock`]'s "What it does not
 //!   make atomic"; the short form is that closing the plain-store half means
 //!   every store in the machine taking that lock, and a plain store racing a
 //!   locked read-modify-write is already a data race in the guest's own terms.
@@ -3556,14 +3556,14 @@ impl X86 {
     /// piece of architectural state that a second engine can hand over: what a
     /// hypervisor reports for `IA32_TSC` and what this core reports for it are
     /// the same *quantity* even though they advance at different *rates*.
-    /// `accel::state` is the caller, and
-    /// [`crate::accel::state::restore_into_vcpu`] is the other direction.
+    /// The `rsemu-accel` crate's `state` module is the caller, and its
+    /// `restore_into_vcpu` is the other direction.
     ///
     /// Nothing else in this core reads the absolute value: [`step`](X86::step)
     /// and [`run`](X86::run) report the cycles they charged as a delta, so the
     /// scheduler's accounting is untouched by a jump here. A guest's own
-    /// timekeeping is not — see the module documentation of
-    /// [`accel::state`](crate::accel::state) for what an engine switch does to
+    /// timekeeping is not — see the module documentation of the
+    /// `rsemu-accel` crate's `state` module for what an engine switch does to
     /// a calibrated TSC.
     ///
     /// The value lands where [`tsc`](X86::tsc) will read it back, not on the
@@ -3703,7 +3703,7 @@ impl X86 {
     /// crossed from silicon to the interpreter arrived with the shadow gone
     /// and took an interrupt one instruction early, on the half-loaded
     /// `SS:SP` the shadow exists to protect.
-    /// [`accel::state`](crate::accel::state) is that caller.
+    /// The `rsemu-accel` crate's `state` module is that caller.
     ///
     /// Not something a guest instruction should reach: `STI`, `MOV SS` and
     /// `POP SS` set it for themselves, and `step` clears it.

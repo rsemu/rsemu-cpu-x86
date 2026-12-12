@@ -53,7 +53,7 @@
 //! is modelled for them; it is not what anything since the Pentium does, and
 //! modelling it there cost more than fidelity — it put a walk at a point no
 //! static analysis of a translated block can predict, which is why
-//! [`super::lift`] refused paged code.
+//! `super::lift` refused paged code.
 //!
 //! The TLB is **derived state**: it is re-derivable from the page tables, so
 //! CLAUDE.md's rule applies and it is never serialized. It is flushed on every
@@ -350,7 +350,7 @@ impl TlbEntry {
 /// unified buffer and it is why the 386 and the 486 keep it here. It is *not*
 /// real on anything since, and modelling it there costs more than fidelity:
 /// the walk lands at a point no static analysis of a block can predict, so
-/// [`super::lift`] cannot charge it and has to refuse paged code outright. On
+/// `super::lift` cannot charge it and has to refuse paged code outright. On
 /// a part whose hardware has two buffers, a block's only fetch translation is
 /// the one at its entry.
 ///
@@ -383,7 +383,7 @@ pub struct Tlb {
 /// out from under the lock to serialize it, and a snapshot carries no derived
 /// state at all — this buffer included (`CLAUDE.md`, *Devices*). Dropping the
 /// shadow is always sound in the direction that matters: a table with no shadow
-/// publishes no [`crate::jit::MemPlan`], so every access takes the call. The
+/// publishes no `jit::MemPlan`, so every access takes the call. The
 /// *original* keeps its own, which stays in lockstep with the translations the
 /// original still holds.
 impl Clone for Tlb {

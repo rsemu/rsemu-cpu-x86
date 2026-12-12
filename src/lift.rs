@@ -808,8 +808,8 @@ pub const EFLAGS_REST: RegSlot = RegSlot(23);
 /// It is a slot because of [`Origin::Flat`]'s inlined memory path and for no
 /// other reason. `IrHost::load` latches the byte itself, so a block whose every
 /// access is a call needs no slot at all; an access the **backend** serves
-/// never reaches the host, and [`FastMem::note_fast_load`] is handed neither the
-/// address nor the value, so the byte has nowhere to come from but the block.
+/// never reaches the host, and `jit::FastMem::note_fast_load` is handed neither
+/// the address nor the value, so the byte has nowhere to come from but the block.
 /// So the block carries it: one shift after each inlined access, published like
 /// any other slot at the boundary the guest could be standing on.
 ///
@@ -818,8 +818,6 @@ pub const EFLAGS_REST: RegSlot = RegSlot(23);
 /// through to `Exec` rather than into the slot array, because a fault that a
 /// *call* raised has already latched the byte the walk put there and a
 /// published slot must not overwrite it. See that file's `Host::bus_locked`.
-///
-/// [`FastMem::note_fast_load`]: crate::jit::FastMem::note_fast_load
 pub const OPEN_BUS: RegSlot = RegSlot(24);
 
 /// One past the highest slot this frontend numbers.

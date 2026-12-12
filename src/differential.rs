@@ -146,7 +146,7 @@
 //!
 //! [`compare`] runs **one block**, freshly lifted, and stops. That is right
 //! for testing a frontend and blind to everything the translation runtime
-//! does, so [`compare_cached`] (with the `jit` feature) is the second harness:
+//! does, so `compare_cached` (with the `jit` feature) is the second harness:
 //! the same oracle, the same columns, but many blocks through
 //! `jit::Dispatcher` — served from a block cache, chained exit to successor,
 //! invalidated when the guest writes into a translated page, and with the
