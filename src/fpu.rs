@@ -401,6 +401,19 @@ impl X87 {
         Env::X87.round(self.round())
     }
 
+    /// Recompute `ES` and `B` from the exception flags and masks — the
+    /// summary is combinational (`Exec::x87_resummarise` says why), so
+    /// anything that loads a status word and a control word together calls
+    /// this after.
+    pub(super) const fn resummarise(&mut self) {
+        let live = self.status & sw::EXCEPTIONS & self.unmasked();
+        if live != 0 {
+            self.status |= sw::ES | sw::B;
+        } else {
+            self.status &= !(sw::ES | sw::B);
+        }
+    }
+
     /// Which exceptions are **unmasked** in the control word.
     #[inline]
     #[must_use]

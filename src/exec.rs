@@ -106,7 +106,7 @@ use super::fpu::{Sse, X87};
 use super::hostexit::{FaultDetail, HostExits};
 use super::isa::{self, Arg, Bits, Fields, Op, Rep, seg};
 use super::paging::{self, Tlb};
-use super::prot::{self, Sys, cr0};
+use super::prot::{self, Sys, cr0, dr6, dr7};
 use super::{Config, Lines, Regs, Variant, flags, linear};
 
 /// Clocks the reset sequence spends before the first fetch.
@@ -439,6 +439,16 @@ pub(super) struct State {
     /// Not architectural and not in the snapshot: it belongs to the host's
     /// breakpoints, which are configuration rather than state.
     pub break_resume: Option<u64>,
+    /// Debug-exception conditions held over to the next instruction boundary
+    /// — `DR6` bits, `BS` and `B0`-`B3` — because the instruction that raised
+    /// them also set the interrupt shadow.
+    ///
+    /// A `MOV SS` or `POP SS` holds a debug exception pending until after the
+    /// instruction that follows it, so that the `SS:RSP` pair is reloaded
+    /// before any handler can run (*Intel SDM* volume 3 §6.8.3). Architectural
+    /// — a snapshot taken between the two instructions has a trap owed — and
+    /// in the snapshot.
+    pub pending_db: u32,
     /// The generator `RDRAND` and `RDSEED` draw from: a seeded SplitMix64
     /// (`core::rand::Stream`).
     ///
@@ -984,6 +994,7 @@ impl State {
             last_fault: 0,
             debt: 0,
             break_resume: None,
+            pending_db: 0,
             rng: Stream::new(0),
             rng_draws: 0,
         }
@@ -1127,6 +1138,14 @@ pub(super) struct Exec<'a> {
     /// location stores only if the location still holds what was read
     /// ([`LockWatch`]). `None` outside one.
     lock_watch: Option<LockWatch>,
+    /// The data breakpoints (`DR0`-`DR3` armed by `DR7`) this instruction's
+    /// accesses have hit, as `DR6`'s `B0`-`B3` bits. A data breakpoint is a
+    /// *trap*: reported once the instruction has completed, and forgotten if
+    /// it faults, because the restarted instruction makes the access again.
+    db_hits: u32,
+    /// This step ended a repeated string instruction part-way, with `RIP`
+    /// back on its prefix to resume it ([`Exec::string`]).
+    rep_suspended: bool,
 }
 
 /// Where this core publishes its position (`core::sched::TickCursor`), and
@@ -1256,6 +1275,8 @@ impl<'a> Exec<'a> {
             cr2_entry,
             refused: None,
             lock_watch: None,
+            db_hits: 0,
+            rep_suspended: false,
         }
     }
 
@@ -1285,6 +1306,8 @@ impl<'a> Exec<'a> {
         // A refusal no linear access claimed — a page-walk read, a descriptor
         // fetch — belongs to the instruction that made it, not the next one.
         self.refused = None;
+        self.db_hits = 0;
+        self.rep_suspended = false;
     }
 
     /// Lend this borrow what the host has armed (`core::exec`, issue #35).
@@ -1369,7 +1392,17 @@ impl<'a> Exec<'a> {
     /// `core::exec` asks for. The prefetch queue is flushed because the host
     /// is about to read and write the state it stopped in, memory included,
     /// and an 8086's queue would otherwise hold bytes fetched before it did.
+    ///
+    /// A host that asked for them (`X86::set_syscall_exit_writes`) gets
+    /// `SYSCALL`'s two register writes made anyway — `RCX` the return
+    /// address, `R11` the flags — which are the part of the instruction a
+    /// kernel's own entry code reads back, and which no host then has to
+    /// recompute. Nothing else of the architectural instruction happens.
     pub(super) fn syscall_exit(&mut self, f: &Fields) {
+        if f.insn.op == Op::SYSCALL && self.host.is_some_and(HostExits::syscall_writes) {
+            self.state.regs.rcx = self.state.regs.rip;
+            self.state.regs.r[3] = u64::from(self.state.regs.eflags);
+        }
         self.state.queue.flush();
         self.exit = Some(Exit::new(ExitReason::SYSCALL, self.start_ip, f.len));
     }
@@ -1752,6 +1785,21 @@ impl<'a> Exec<'a> {
             return self.used;
         }
 
+        // The architectural instruction breakpoints, after the host's: a
+        // fault, so reported before anything is fetched. `RF` set suppresses
+        // them for this one instruction, and is cleared once the check has
+        // been made (*Intel SDM* volume 3 §17.3.1.1).
+        if self.state.regs.eflags & flags::RF != 0 {
+            self.state.regs.eflags &= !flags::RF;
+        } else if self.state.sys.dr[7] & dr7::ENABLES != 0 && !self.legacy() {
+            let at = self.fetch_linear();
+            let hits = self.code_breakpoints(at);
+            if hits != 0 {
+                self.instruction_breakpoint(at, hits);
+                return self.used;
+            }
+        }
+
         // `TF` is sampled before the instruction runs, which is why a `POPF`
         // that sets it does not trap on itself.
         let trap = self.flag(flags::TF) && !shadow;
@@ -1780,16 +1828,168 @@ impl<'a> Exec<'a> {
             self.deliver(fault);
             return self.used;
         }
+        // A repeat stopped part-way resumes at its prefix, and the
+        // instruction breakpoint there must not fire again for the same
+        // instruction: hardware gets that from an `RF` of 1 in the frame an
+        // interrupt between iterations pushes, and this is the same boundary
+        // (*Intel SDM* volume 3 §17.3.1.1). Set only while a breakpoint is
+        // armed, where it is the only thing it changes.
+        if self.rep_suspended && self.state.sys.dr[7] & dr7::ENABLES != 0 && !self.legacy() {
+            self.state.regs.eflags |= flags::RF;
+        }
+        // The debug traps: single step and the data breakpoints, both
+        // reported *after* the instruction, so the state a handler sees is the
+        // state the instruction produced.
+        let mut debug = ::core::mem::take(&mut self.db_hits);
+        if trap {
+            debug |= dr6::BS;
+        }
+        if self.state.int_shadow {
+            // Held over the shadow, to the next boundary.
+            self.state.pending_db |= debug;
+            debug = 0;
+        } else {
+            debug |= ::core::mem::take(&mut self.state.pending_db);
+        }
         // An instruction that left the core is the host's to finish, single
         // step included.
-        if trap && !self.state.int_shadow && self.exit.is_none() {
-            self.charge(Op::INT.clocks());
-            // A single-step trap fires *after* the instruction, so the state
-            // it saves is the state the instruction produced.
-            self.entry = self.state.regs;
-            self.deliver(Fault::bare(VEC_DEBUG));
+        if debug != 0 && self.exit.is_none() {
+            self.debug_trap(debug);
         }
         self.used
+    }
+
+    /// Which enabled execution breakpoints an instruction starting at linear
+    /// address `at` hits, as `DR6`'s `B0`-`B3`.
+    ///
+    /// `R/Wn = 00` is an execution breakpoint, and its length field must be
+    /// `00` — the SDM leaves any other length undefined, and it is read as one
+    /// byte here. The address is compared in the width of a linear address:
+    /// thirty-two bits outside 64-bit mode.
+    fn code_breakpoints(&self, at: u64) -> u32 {
+        let dr = &self.state.sys.dr;
+        let mask = if self.sixty_four() {
+            u64::MAX
+        } else {
+            0xffff_ffff
+        };
+        let mut hits = 0;
+        for n in 0..4 {
+            if dr7::enabled(dr[7], n)
+                && dr7::rw(dr[7], n) == dr7::EXECUTE
+                && dr[n] & mask == at & mask
+            {
+                hits |= 1 << n;
+            }
+        }
+        hits
+    }
+
+    /// Note which enabled data breakpoints an access of `size` bytes at
+    /// linear address `lin` hits.
+    ///
+    /// `R/Wn = 01` fires on a write, `11` on a read or a write; `10` (I/O,
+    /// with `CR4.DE`) is not modelled and fires on nothing. A breakpoint
+    /// covers `LENn` bytes — 1, 2, 8 or 4 for `00`, `01`, `10` and `11` —
+    /// from its address with the low bits that length implies cleared, and an
+    /// access hits it if any byte of the two overlaps (*Intel SDM* volume 3
+    /// §17.2.4, §17.2.5).
+    #[cold]
+    #[inline(never)]
+    fn watch(&mut self, lin: u64, size: u8, write: bool) {
+        let dr = self.state.sys.dr;
+        let mask = if self.sixty_four() {
+            u64::MAX
+        } else {
+            0xffff_ffff
+        };
+        for n in 0..4 {
+            if !dr7::enabled(dr[7], n) {
+                continue;
+            }
+            match dr7::rw(dr[7], n) {
+                dr7::WRITE if write => {}
+                dr7::ACCESS => {}
+                _ => continue,
+            }
+            let len = dr7::len(dr[7], n);
+            let base = dr[n] & !(len - 1) & mask;
+            let first = lin & mask;
+            let overlaps = first.wrapping_sub(base) & mask < len
+                || base.wrapping_sub(first) & mask < u64::from(size);
+            if overlaps {
+                self.db_hits |= 1 << n;
+            }
+        }
+    }
+
+    /// Report an instruction breakpoint: a fault, with the instruction not
+    /// started and `RIP` on it.
+    ///
+    /// `DR6` names the breakpoints that hit. Through the guest's table it is
+    /// an ordinary `#DB` delivery, which pushes this `RIP` and an `RF` of 0 —
+    /// the handler sets `RF` in the frame to step over the breakpoint. As an
+    /// exit (`ExitReason::FAULT` in the mask) it is a fault exit with the
+    /// vector 1, the address the instruction starts at and an `Execute`
+    /// access; the host, standing in for that handler, sets `RF` before it
+    /// resumes or the breakpoint fires again.
+    fn instruction_breakpoint(&mut self, at: u64, hits: u32) {
+        let dr6 = &mut self.state.sys.dr[6];
+        *dr6 = (*dr6 & !u64::from(dr6::B_ALL)) | u64::from(hits);
+        self.entry = self.state.regs;
+        if self.exits(ExitReason::FAULT) {
+            self.state.queue.flush();
+            let detail = FaultDetail {
+                vector: VEC_DEBUG,
+                error: None,
+            };
+            self.exit = Some(
+                Exit::new(ExitReason::FAULT, self.state.regs.rip, 0)
+                    .with_detail(detail.to_detail())
+                    .with_access(at, ExitAccess::Execute),
+            );
+            return;
+        }
+        self.charge(Op::INT.clocks());
+        self.state.queue.flush();
+        self.deliver(Fault::bare(VEC_DEBUG));
+    }
+
+    /// Report the debug traps an instruction raised — `bits` being `DR6`'s
+    /// `BS` and `B0`-`B3` — once it has completed.
+    ///
+    /// `DR6` gets them, the breakpoint bits replacing the ones a previous
+    /// exception left and `BS` added (the SDM lets the processor clear
+    /// `B0`-`B3`, and no other bit). Through the guest's table it is a `#DB`
+    /// pushing the state the instruction produced. As an exit it is
+    /// `ExitReason::FAULT` with the vector 1 — but a **trap**: the core is
+    /// left *past* the instruction, its effects committed, and `Exit::pc` and
+    /// `Exit::len` name the instruction that trapped. The host resumes at the
+    /// core's `RIP`.
+    fn debug_trap(&mut self, bits: u32) {
+        let dr6 = &mut self.state.sys.dr[6];
+        let breakpoints = bits & dr6::B_ALL;
+        if breakpoints != 0 {
+            *dr6 &= !u64::from(dr6::B_ALL);
+        }
+        *dr6 |= u64::from(bits);
+        if self.exits(ExitReason::FAULT) {
+            self.state.queue.flush();
+            let detail = FaultDetail {
+                vector: VEC_DEBUG,
+                error: None,
+            };
+            self.exit = Some(
+                Exit::new(ExitReason::FAULT, self.start_ip, self.insn_len)
+                    .with_detail(detail.to_detail()),
+            );
+            return;
+        }
+        self.charge(Op::INT.clocks());
+        // A trap fires *after* the instruction, so the state it saves is the
+        // state the instruction produced.
+        self.entry = self.state.regs;
+        self.deliver(Fault::bare(VEC_DEBUG));
     }
 
     /// Deliver an event, escalating to a double fault and then to shutdown as
@@ -2163,7 +2363,11 @@ impl<'a> Exec<'a> {
             return Ok(self.read_mem_legacy(sr, offset, size));
         }
         let lin = self.seg_linear(sr, offset, u64::from(size), false)?;
-        self.linear_read_inline(lin, size)
+        let value = self.linear_read_inline(lin, size)?;
+        if self.state.sys.dr[7] & dr7::ENABLES != 0 {
+            self.watch(lin, size, false);
+        }
+        Ok(value)
     }
 
     /// [`Exec::read_mem`] on a part with no protected mode.
@@ -2184,7 +2388,11 @@ impl<'a> Exec<'a> {
             return Ok(());
         }
         let lin = self.seg_linear(sr, offset, u64::from(size), true)?;
-        self.linear_write_inline(lin, size, value)
+        self.linear_write_inline(lin, size, value)?;
+        if self.state.sys.dr[7] & dr7::ENABLES != 0 {
+            self.watch(lin, size, true);
+        }
+        Ok(())
     }
 
     /// [`Exec::write_mem`] on a part with no protected mode.
@@ -5184,6 +5392,7 @@ impl<'a> Exec<'a> {
             {
                 self.state.regs.rip = self.start_ip;
                 self.state.queue.flush();
+                self.rep_suspended = true;
                 return Ok(());
             }
         }

@@ -1,22 +1,28 @@
 //! What a user-mode host running x86-64 and i386 Linux programs needs of the
 //! core beyond the instruction set it already had: group 15's prefixed
 //! forms decoded as the instructions they are, `CLFLUSH` and its two
-//! siblings, FSGSBASE, `RDTSCP`, `RDRAND`/`RDSEED`, and the later parts'
-//! `DAA` and `DAS`.
+//! siblings, FSGSBASE, `RDTSCP`, `RDRAND`/`RDSEED`, the later parts' `DAA`
+//! and `DAS`, the debug registers firing, and the host-side seams — the
+//! `SYSCALL` exit's register writes, `#DB` as an exit, `cpuid` and the XSAVE
+//! area.
 //!
 //! Reference results are the *Intel SDM*'s, and where it leaves a choice,
 //! what an x86-64 part did when the same bytes ran natively (each such
 //! measurement says so where it is used).
 
-use super::long_mode::{cpuid64, faults64, la, run64_on};
+use super::long_mode::{cpuid64, enter_long_mode_code, faults64, la, run64_on};
 use super::*;
+use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason, ExitingCore};
 use crate::core::props::Props;
-use crate::cpu::x86::prot::{cr4, msr};
+use crate::core::sched::Budget;
+use crate::cpu::x86::prot::{cr4, dr6, msr, xcr0};
+use crate::cpu::x86::{Engine, FaultDetail};
 
-/// `#UD`, `#GP` and `#PF`.
+/// `#UD`, `#GP`, `#PF` and `#DB`.
 const UD: u64 = 6;
 const GP: u64 = 13;
 const PF: u64 = 14;
+const DB: u8 = 1;
 
 /// `mov rax, imm64`.
 fn mov_rax(value: u64) -> Vec<u8> {
@@ -35,6 +41,59 @@ fn wrmsr(index: u32, value: u64) -> Vec<u8> {
     code.extend_from_slice(&((value >> 32) as u32).to_le_bytes());
     code.extend_from_slice(&[0x0f, 0x30]);
     code
+}
+
+/// Every engine this build has, as `host_exits` runs them: the interpreter is
+/// the oracle, and the translating engines must defer to it while a debug
+/// breakpoint is armed.
+fn engines() -> Vec<Engine> {
+    #[allow(unused_mut)]
+    let mut all = alloc::vec![Engine::Interp];
+    #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+    all.extend([Engine::Jit, Engine::JitHost]);
+    all
+}
+
+/// A core with `features` on `engine`, brought into 64-bit mode at
+/// privilege 0 by its own code, then running `code` at `la::CODE64`.
+fn long64(features: Features, engine: Engine, code: &[u8]) -> Pc {
+    let pc = Pc::with_features(Variant::X86_64, features);
+    let cpu = X86::new(
+        Config::default()
+            .with_variant(Variant::X86_64)
+            .with_features(features),
+    )
+    .with_engine(engine);
+    cpu.attach_space(pc.cpu.space().expect("a memory space"));
+    cpu.attach_io_space(pc.cpu.io_space().expect("an I/O space"));
+    let pc = Pc {
+        cpu: Arc::new(cpu),
+        ..pc
+    };
+    pc.start_protected();
+    let mut sys = pc.cpu.sys();
+    sys.cr4 |= cr4::OSFXSR | cr4::OSXMMEXCPT;
+    pc.cpu.set_sys(sys);
+    pc.prepare_long();
+    pc.write(at::CODE0, &enter_long_mode_code(la::CODE64));
+    pc.write(la::CODE64, code);
+    pc
+}
+
+fn exit(pc: &Pc, budget: u64) -> Option<Exit> {
+    pc.cpu.run_to_exit(Budget::of(budget)).exit
+}
+
+/// Run until the core reaches 64-bit mode, so a host can arm something that
+/// must not fire during the bring-up.
+fn reach_64(pc: &Pc) {
+    for _ in 0..200 {
+        if pc.cpu.sys().sixty_four() {
+            return;
+        }
+        pc.cpu.step();
+    }
+    panic!("never reached 64-bit mode");
 }
 
 // ---- Group 15 under a mandatory prefix --------------------------------------
@@ -539,10 +598,319 @@ fn daa_and_das_follow_the_sdm_on_the_later_parts() {
     assert_eq!(pc.regs().eflags & flags::CF, 0);
 }
 
+// ---- SYSCALL's register writes on the host exit -----------------------------
+
+#[test]
+fn a_syscall_exit_can_keep_rcx_and_r11() {
+    for engine in engines() {
+        // mov eax, 60 ; syscall ; hlt
+        let pc = long64(
+            Features::X86_64,
+            engine,
+            &[0xb8, 60, 0, 0, 0, 0x0f, 0x05, 0xf4],
+        );
+        pc.cpu
+            .set_exit_mask(ExitMask::NONE.with(ExitReason::SYSCALL));
+        assert!(!pc.cpu.syscall_exit_writes(), "off by default");
+        pc.cpu.set_syscall_exit_writes(true);
+        let e = exit(&pc, 100_000).expect("an exit");
+        assert_eq!(e.reason, ExitReason::SYSCALL, "{engine:?}");
+        let r = pc.cpu.regs();
+        assert_eq!(r.rip, la::CODE64 + 7, "past the instruction");
+        assert_eq!(r.rcx, la::CODE64 + 7, "RCX: the return address");
+        assert_eq!(r.r[3], u64::from(r.eflags), "R11: the flags");
+        assert_eq!((r.cs, r.ss), (0x18, 0x10), "and nothing else of it");
+    }
+}
+
+// ---- #DB: single step and the debug registers --------------------------------
+
+/// `TF` set by `POPFQ`: the first trap is after the instruction that
+/// follows, and with `FAULT` in the mask it is an exit past that
+/// instruction, `DR6.BS` set.
+#[test]
+fn a_single_step_trap_is_an_exit_when_the_host_takes_faults() {
+    for engine in engines() {
+        // pushfq ; or qword [rsp], 0x100 ; popfq ; nop ; nop ; hlt
+        let code = [
+            0x9c, 0x48, 0x81, 0x0c, 0x24, 0x00, 0x01, 0x00, 0x00, 0x9d, 0x90, 0x90, 0xf4,
+        ];
+        let pc = long64(Features::X86_64, engine, &code);
+        pc.cpu.set_exit_mask(ExitMask::NONE.with(ExitReason::FAULT));
+        let e = exit(&pc, 100_000).expect("an exit");
+        assert_eq!(e.reason, ExitReason::FAULT, "{engine:?}");
+        assert_eq!(FaultDetail::from_detail(e.detail).vector, DB);
+        assert_eq!(FaultDetail::from_detail(e.detail).error, None);
+        assert_eq!((e.pc, e.len), (la::CODE64 + 10, 1), "the first nop trapped");
+        assert_eq!(pc.cpu.regs().rip, la::CODE64 + 11, "a trap: past it");
+        assert_ne!(pc.cpu.sys().dr[6] & u64::from(dr6::BS), 0, "DR6.BS");
+        // And the next instruction traps again.
+        let e = exit(&pc, 1_000).expect("an exit");
+        assert_eq!(e.pc, la::CODE64 + 11);
+    }
+}
+
+/// `DR0` on an instruction: a fault before it, through the guest's table
+/// with `DR6.B0` and the instruction's address pushed — and the handler's
+/// `IRETQ` with `RF` set in the frame runs the instruction rather than
+/// faulting again.
+#[test]
+fn an_execution_breakpoint_faults_before_the_instruction() {
+    // nop ; mov eax, 1 ; hlt
+    let code = [0x90, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xf4];
+    let pc = long64(Features::X86_64, Engine::Interp, &code);
+    // The handler sets `RF` in the frame and returns:
+    // or dword [rsp+16], 0x10000 ; iretq
+    pc.idt64(u64::from(DB), 0x18, la::HANDLER);
+    pc.write(
+        la::HANDLER,
+        &[0x81, 0x4c, 0x24, 0x10, 0x00, 0x00, 0x01, 0x00, 0x48, 0xcf],
+    );
+    reach_64(&pc);
+    let mut sys = pc.cpu.sys();
+    sys.dr[0] = la::CODE64 + 1;
+    sys.dr[7] = 1; // L0, execute, one byte
+    pc.cpu.set_sys(sys);
+    let before = pc.cpu.regs().rsp;
+    pc.cpu.step(); // the nop
+    pc.cpu.step(); // the breakpoint: into the handler
+    let r = pc.regs();
+    assert_eq!(r.rip, la::HANDLER, "#DB taken");
+    assert_ne!(r.rax, 1, "nothing ran");
+    assert_eq!(
+        pc.read64(r.rsp),
+        la::CODE64 + 1,
+        "a fault: RIP is the instruction"
+    );
+    assert_eq!(pc.cpu.sys().dr[6] & 0xf, 1, "DR6.B0");
+    assert_eq!(
+        pc.read64(r.rsp + 16) & u64::from(flags::RF),
+        0,
+        "RF 0 pushed"
+    );
+    pc.run(10);
+    let r = pc.regs();
+    assert_eq!(r.rax, 1, "the IRETQ with RF ran the instruction once");
+    assert!(pc.cpu.is_halted());
+    assert_eq!(r.rsp, before, "and the frame is gone");
+    assert_eq!(
+        r.eflags & flags::RF,
+        0,
+        "RF cleared once the check was made"
+    );
+}
+
+/// The same breakpoint with the host taking faults: an exit at the
+/// instruction with an `Execute` access, again until the host sets `RF`.
+#[test]
+fn an_execution_breakpoint_is_a_fault_exit() {
+    for engine in engines() {
+        // nop ; mov eax, 1 ; hlt
+        let code = [0x90, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xf4];
+        let pc = long64(Features::X86_64, engine, &code);
+        reach_64(&pc);
+        pc.cpu.set_exit_mask(ExitMask::USER);
+        let mut sys = pc.cpu.sys();
+        sys.dr[1] = la::CODE64 + 1;
+        sys.dr[7] = 1 << 3; // G1, execute
+        pc.cpu.set_sys(sys);
+        let e = exit(&pc, 10_000).expect("an exit");
+        assert_eq!(e.reason, ExitReason::FAULT, "{engine:?}");
+        assert_eq!(FaultDetail::from_detail(e.detail).vector, DB);
+        assert_eq!((e.pc, e.len), (la::CODE64 + 1, 0));
+        assert_eq!((e.address, e.access), (la::CODE64 + 1, ExitAccess::Execute));
+        assert_eq!(pc.cpu.regs().rip, la::CODE64 + 1);
+        assert_eq!(pc.cpu.sys().dr[6] & 0xf, 0b10, "DR6.B1");
+        // Resumed as it stands, it stops again.
+        let again = exit(&pc, 10_000).expect("an exit");
+        assert_eq!(again.pc, e.pc);
+        // With `RF`, the instruction runs.
+        let mut r = pc.cpu.regs();
+        r.eflags |= flags::RF;
+        pc.cpu.set_regs(r);
+        pc.cpu.set_exit_mask(ExitMask::USER.with(ExitReason::HALT));
+        let e = exit(&pc, 10_000).expect("the hlt");
+        assert_eq!(e.reason, ExitReason::HALT);
+        assert_eq!(pc.cpu.regs().rax, 1);
+        assert_eq!(pc.cpu.regs().eflags & flags::RF, 0);
+    }
+}
+
+/// `DR2` armed on writes to a doubleword: a store into it traps *after* the
+/// instruction, a load from it does not, and with `R/W = 11` the load does
+/// too. Each as an exit, past the instruction, `DR6.B2` set.
+#[test]
+fn a_data_breakpoint_traps_after_the_access() {
+    // mov dword [MARK+2], 0x1234 (an overlapping store) ; nop ;
+    // mov eax, [MARK] ; nop ; hlt
+    let mut code = alloc::vec![0xc7, 0x04, 0x25];
+    code.extend_from_slice(&((la::MARK + 2) as u32).to_le_bytes());
+    code.extend_from_slice(&0x1234u32.to_le_bytes());
+    let store_len = code.len() as u64;
+    code.push(0x90);
+    code.extend_from_slice(&[0x8b, 0x04, 0x25]);
+    code.extend_from_slice(&(la::MARK as u32).to_le_bytes());
+    code.extend_from_slice(&[0x90, 0xf4]);
+    let load_at = la::CODE64 + store_len + 1;
+    for engine in engines() {
+        for (rw, load_traps) in [(0b01u64, false), (0b11, true)] {
+            let pc = long64(Features::X86_64, engine, &code);
+            reach_64(&pc);
+            pc.cpu.set_exit_mask(ExitMask::USER.with(ExitReason::HALT));
+            let mut sys = pc.cpu.sys();
+            sys.dr[2] = la::MARK;
+            // G2, R/W2, LEN2 = 11 (four bytes)
+            sys.dr[7] = (1 << 5) | (rw << 24) | (0b11 << 26);
+            pc.cpu.set_sys(sys);
+            let e = exit(&pc, 10_000).expect("the store traps");
+            assert_eq!(e.reason, ExitReason::FAULT, "{engine:?}");
+            assert_eq!(FaultDetail::from_detail(e.detail).vector, DB);
+            assert_eq!((e.pc, u64::from(e.len)), (la::CODE64, store_len));
+            assert_eq!(pc.cpu.regs().rip, la::CODE64 + store_len, "past it");
+            assert_eq!(pc.read64(la::MARK) >> 16, 0x1234, "the store happened");
+            assert_eq!(pc.cpu.sys().dr[6] & 0xf, 0b100, "DR6.B2");
+            let e = exit(&pc, 10_000).expect("an exit");
+            if load_traps {
+                assert_eq!(e.reason, ExitReason::FAULT);
+                assert_eq!(e.pc, load_at, "the load traps under R/W = 11");
+                let e = exit(&pc, 10_000).expect("the hlt");
+                assert_eq!(e.reason, ExitReason::HALT);
+            } else {
+                assert_eq!(e.reason, ExitReason::HALT, "a load passes R/W = 01");
+            }
+        }
+    }
+}
+
+/// Without the host taking faults, a data breakpoint is a `#DB` through the
+/// guest's table, pushing the state after the instruction.
+#[test]
+fn a_data_breakpoint_is_delivered_to_the_guest() {
+    // mov byte [MARK+7], 1 ; nop ; hlt
+    let mut code = alloc::vec![0xc6, 0x04, 0x25];
+    code.extend_from_slice(&((la::MARK + 7) as u32).to_le_bytes());
+    code.extend_from_slice(&[0x01, 0x90, 0xf4]);
+    let pc = long64(Features::X86_64, Engine::Interp, &code);
+    pc.idt64(u64::from(DB), 0x18, la::HANDLER);
+    pc.write(la::HANDLER, &[0xf4]);
+    reach_64(&pc);
+    let mut sys = pc.cpu.sys();
+    sys.dr[3] = la::MARK; // eight bytes from here, so +7 is inside
+    sys.dr[7] = (1 << 6) | (0b01 << 28) | (0b10 << 30);
+    pc.cpu.set_sys(sys);
+    pc.run(10);
+    let r = pc.regs();
+    assert_eq!(r.rip, la::HANDLER + 1, "#DB taken");
+    assert_eq!(pc.read64(r.rsp), la::CODE64 + 8, "after the store");
+    assert_eq!(pc.cpu.sys().dr[6] & 0xf, 0b1000, "DR6.B3");
+}
+
+// ---- The host's queries: CPUID and the XSAVE area ---------------------------
+
+/// `X86::cpuid` answers what the instruction loads.
+#[test]
+fn the_cpuid_query_is_what_the_instruction_answers() {
+    let features = Features {
+        rdseed: true,
+        clflushopt: true,
+        clwb: true,
+        ..Features::X86_64_V3
+    };
+    let cpu = Pc::with_features(Variant::X86_64, features).cpu;
+    for (leaf, sub) in [
+        (0, 0),
+        (1, 0),
+        (2, 0),
+        (7, 0),
+        (7, 1),
+        (0xd, 0),
+        (0xd, 1),
+        (0xd, 2),
+        (0x15, 0),
+        (0x8000_0000, 0),
+        (0x8000_0001, 0),
+        (0x8000_0007, 0),
+        (0x8000_0008, 0),
+    ] {
+        let (a, b, c, d) = cpuid64(features, leaf, sub);
+        assert_eq!(cpu.cpuid(leaf, sub), [a, b, c, d], "leaf {leaf:#x}.{sub}");
+    }
+    assert_eq!(
+        cpu.cpuid(7, 0)[1] & ((1 << 23) | (1 << 24)),
+        (1 << 23) | (1 << 24),
+        "CLFLUSHOPT and CLWB"
+    );
+    // A part without `CPUID` answers nothing.
+    assert_eq!(Pc::new(Variant::I80386).cpu.cpuid(0, 0), [0; 4]);
+}
+
+/// The area `X86::xsave_area` builds is byte for byte the one `XSAVE64`
+/// writes, and `X86::xrstor_area` puts it back.
+#[test]
+fn xsave_area_matches_the_instruction() {
+    const AREA: u64 = 0x2_c000;
+    // xor ecx, ecx ; mov eax, 7 ; xor edx, edx ; xsetbv ;
+    // vpcmpeqd ymm3, ymm3, ymm3 ; fld1 ; fldpi ;
+    // mov eax, 7 ; xor edx, edx ; mov rdi, AREA ; xsave64 [rdi] ; hlt
+    let mut code = alloc::vec![
+        0x31, 0xc9, 0xb8, 0x07, 0x00, 0x00, 0x00, 0x31, 0xd2, 0x0f, 0x01, 0xd1, 0xc5, 0xe5, 0x76,
+        0xdb, 0xd9, 0xe8, 0xd9, 0xeb, 0xb8, 0x07, 0x00, 0x00, 0x00, 0x31, 0xd2, 0x48, 0xbf,
+    ];
+    code.extend_from_slice(&AREA.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x0f, 0xae, 0x27, 0xf4]);
+    let pc = Pc::with_features(Variant::X86_64, Features::X86_64_V3);
+    let pc = run64_on(pc, cr4::OSFXSR | cr4::OSXMMEXCPT | cr4::OSXSAVE, &code);
+    assert_eq!(
+        pc.regs().rip,
+        la::CODE64 + code.len() as u64,
+        "ran to the hlt"
+    );
+    let image = pc.cpu.xsave_area(xcr0::X87 | xcr0::SSE | xcr0::AVX);
+    assert_eq!(image.len(), 832, "the legacy region, the header, AVX");
+    let guest: Vec<u8> = (0..image.len() as u64)
+        .map(|i| pc.ram.read_u8(AREA + i).unwrap())
+        .collect();
+    assert_eq!(image, guest, "the same bytes the instruction wrote");
+    assert_eq!(image[512], 0b111, "XSTATE_BV: all three in use");
+
+    // Put it back over a cleared state. The x87 selectors are not in the
+    // 64-bit image, so the comparison is of what the image holds.
+    let sse = pc.cpu.sse();
+    pc.cpu.set_x87(crate::cpu::x86::fpu::X87::new());
+    pc.cpu.set_sse(crate::cpu::x86::fpu::Sse::new());
+    pc.cpu
+        .xrstor_area(&image, xcr0::X87 | xcr0::SSE | xcr0::AVX)
+        .expect("a valid area");
+    assert_eq!(pc.cpu.sse(), sse);
+    assert_eq!(
+        pc.cpu.xsave_area(0b111),
+        image,
+        "and saving it again agrees"
+    );
+
+    // A component left out of `rfbm` is neither saved nor restored; a
+    // reserved `MXCSR` bit and a compacted header are refused whole.
+    let sse_only = pc.cpu.xsave_area(xcr0::SSE);
+    assert_eq!(sse_only[512], 0b010);
+    assert!(sse_only[576..].iter().all(|b| *b == 0), "no AVX component");
+    let mut bad = image.clone();
+    bad[24..28].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    assert!(pc.cpu.xrstor_area(&bad, xcr0::SSE).is_err());
+    let mut bad = image.clone();
+    bad[520 + 7] = 0x80;
+    assert!(pc.cpu.xrstor_area(&bad, xcr0::SSE).is_err());
+    assert!(
+        pc.cpu.xrstor_area(&image[..600], 0b111).is_err(),
+        "too short"
+    );
+    assert_eq!(pc.cpu.sse(), sse, "and a refusal changed nothing");
+}
+
 // ---- The snapshot ------------------------------------------------------------
 
-/// `IA32_TSC_AUX` and the `RDRAND` stream's position come back from a
-/// snapshot, and a second save is byte-identical.
+/// `IA32_TSC_AUX`, a debug trap held over a shadow, and the `RDRAND`
+/// stream's position come back from a snapshot, and a second save is
+/// byte-identical.
 #[test]
 fn the_new_state_round_trips_through_a_snapshot() {
     use crate::core::state::StateReader;
@@ -556,6 +924,7 @@ fn the_new_state_round_trips_through_a_snapshot() {
     let pc = Pc::with_features(Variant::X86_64, features);
     pc.cpu.set_random_seed(99);
     let pc = run64_on(pc, 0, &code);
+    pc.cpu.session.lock().state.pending_db = dr6::BS;
     let save = |pc: &Pc| {
         let mut shape = MachineShape::new();
         shape.add_device("/cpu0", "cpu.x86").unwrap();
@@ -580,6 +949,7 @@ fn the_new_state_round_trips_through_a_snapshot() {
     chunk.end().unwrap();
 
     assert_eq!(pc.cpu.sys().tsc_aux, 0x77);
+    assert_eq!(pc.cpu.session.lock().state.pending_db, dr6::BS);
     assert_eq!(pc.cpu.session.lock().state.rng_draws, 2);
     assert_eq!(save(&pc), bytes, "an identical second save");
     assert_eq!(

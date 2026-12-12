@@ -660,6 +660,66 @@ pub mod cr4 {
     pub const FSGSBASE: u64 = 1 << 16;
 }
 
+/// The fields of `DR7`, the debug control register (*Intel SDM* volume 3
+/// §17.2.4).
+///
+/// Four breakpoints, each with a local and a global enable in the low byte —
+/// `L0 G0 L1 G1 …` — and a four-bit field from bit 16 up: `R/Wn`, the
+/// condition, then `LENn`, the length. The local enables differ from the
+/// global ones only in being cleared by a hardware task switch, which this
+/// core does not do; either one arms a breakpoint here.
+pub mod dr7 {
+    /// Every enable bit, local and global, of all four breakpoints.
+    pub const ENABLES: u64 = 0xff;
+    /// `R/Wn = 00`: break on executing the instruction at the address.
+    pub const EXECUTE: u8 = 0b00;
+    /// `R/Wn = 01`: break on a data write.
+    pub const WRITE: u8 = 0b01;
+    /// `R/Wn = 10`: break on an I/O access, with `CR4.DE`. Not modelled.
+    pub const IO: u8 = 0b10;
+    /// `R/Wn = 11`: break on a data read or write, not a fetch.
+    pub const ACCESS: u8 = 0b11;
+
+    /// Whether breakpoint `n` is enabled, locally or globally.
+    #[inline]
+    #[must_use]
+    pub const fn enabled(dr7: u64, n: usize) -> bool {
+        dr7 & (0b11 << (2 * n)) != 0
+    }
+
+    /// Breakpoint `n`'s `R/Wn` field.
+    #[inline]
+    #[must_use]
+    pub const fn rw(dr7: u64, n: usize) -> u8 {
+        ((dr7 >> (16 + 4 * n)) & 0b11) as u8
+    }
+
+    /// How many bytes breakpoint `n` covers: `LENn` of `00`, `01`, `10` and
+    /// `11` is 1, 2, 8 and 4 bytes. Eight is the 64-bit encoding, and the
+    /// SDM leaves it undefined outside long mode; it means eight here
+    /// everywhere.
+    #[inline]
+    #[must_use]
+    pub const fn len(dr7: u64, n: usize) -> u64 {
+        match (dr7 >> (18 + 4 * n)) & 0b11 {
+            0b00 => 1,
+            0b01 => 2,
+            0b10 => 8,
+            _ => 4,
+        }
+    }
+}
+
+/// The bits of `DR6`, the debug status register, that the processor sets
+/// (*Intel SDM* volume 3 §17.2.3). It never clears any of them but
+/// `B0`-`B3`; a handler that wants a clean slate writes it.
+pub mod dr6 {
+    /// `B0`-`B3`: which breakpoints' conditions were met.
+    pub const B_ALL: u32 = 0xf;
+    /// `BS`: the exception was a single step (`EFLAGS.TF`).
+    pub const BS: u32 = 1 << 14;
+}
+
 /// The bits of `XCR0`, the extended control register that says which state
 /// components the XSAVE feature set manages.
 ///
@@ -2498,9 +2558,11 @@ impl Exec<'_> {
         }
         // The flags first, because `VM` is what makes everything below an
         // 8086 load and what makes [`Exec::cpl`](super::exec) answer 3 from
-        // here on. `RF` is cleared by `IRET` rather than restored, as it is on
-        // every other path out of this instruction.
-        self.set_flags(fl & !flags::RF);
+        // here on. `RF` comes back with them: it is how a debug handler steps
+        // over the instruction breakpoint it was entered for (*Intel SDM*
+        // volume 3 §17.3.1.1, "IRETD/IRETQ ... transfer the RF image from the
+        // stack to the EFLAGS register").
+        self.set_flags(fl);
         *self.state.sys.seg_mut(seg::CS) = v86_seg(cs, true);
         self.state.regs.cs = cs;
         self.state.regs.rip = u64::from(ip as u16);
@@ -2540,9 +2602,12 @@ impl Exec<'_> {
         if opsize == 2 {
             keep |= 0xffff_0000;
         }
-        // `RF` is cleared by `IRET` rather than restored, which is what stops
-        // a debug fault from repeating forever.
-        self.set_flags(((value & !keep) | (old & keep)) & !flags::RF);
+        // `RF` is restored, not cleared: an `RF` of 1 in the frame is how a
+        // debug handler resumes the instruction its breakpoint faulted on
+        // without faulting again, and the processor clears it once that
+        // instruction has passed the check (*Intel SDM* volume 3 §17.3.1.1;
+        // `Exec::step`).
+        self.set_flags((value & !keep) | (old & keep));
     }
 
     // -- Interrupts and gates ------------------------------------------
@@ -4054,10 +4119,11 @@ impl Exec<'_> {
 
     /// `MOV r32, DRn`.
     ///
-    /// The registers exist and round-trip; the breakpoints they describe are
-    /// **not** implemented, so `DR7` can be armed and nothing will fire. That
-    /// is a known gap rather than a silent one: software that sets a
-    /// breakpoint gets no trap rather than a wrong one.
+    /// The breakpoints `DR7` arms fire: execution breakpoints as a fault
+    /// before the instruction, data breakpoints as a trap after it, each
+    /// raising `#DB` with `DR6` saying which (`Exec::step`). What is not
+    /// modelled is listed in `docs/cpu/x86.md`: I/O breakpoints, general
+    /// detect (`DR7.GD`), and the task switch's clearing of the local enables.
     pub(super) fn read_debug(&mut self, index: u8) -> Ex<u64> {
         self.require_ring0()?;
         Ok(self.state.sys.dr[usize::from(Self::debug_index(index))])

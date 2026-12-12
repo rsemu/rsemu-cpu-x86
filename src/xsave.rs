@@ -88,6 +88,7 @@ use super::exec::{Ex, Exec, Fault, State, VEC_NM, VEC_UD};
 use super::fpu::{X87, mxcsr};
 use super::isa::{Fields, Op};
 use super::prot::{cr0, cr4, xcr0};
+use crate::float::x87::F80;
 
 /// Where the header starts: straight after the legacy region.
 pub(super) const HEADER: u64 = 512;
@@ -246,6 +247,210 @@ pub(super) fn cpuid_xsave(features: Features, enabled: u64, sub: u32) -> (u32, u
                 (c.size, c.offset, u32::from(c.align64) << 1, 0)
             }),
     }
+}
+
+/// The standard-format XSAVE area for the components `rfbm` names, built from
+/// `state` without executing anything — what `X86::xsave_area` returns.
+///
+/// The image `XSAVE64` writes in 64-bit mode on a part with long mode, and
+/// `XSAVE` writes in 32-bit mode on one without: sixteen `XMM` registers and
+/// 64-bit x87 pointers on the first, eight and the selector form on the
+/// second. `rfbm` is masked with what the part supports — **not** with
+/// `XCR0`, which is the guest operating system's setting and which a host
+/// building a signal frame passes itself. `XSTATE_BV` is `XINUSE & rfbm`, as
+/// an `XSAVE` into a zeroed area leaves it; every other header byte is zero.
+///
+/// The bytes are the ones the instruction writes at the same offsets, from
+/// the same register reads (`fpexec`'s `store_x87_image` and its siblings,
+/// and the [`COMPONENTS`] hooks): `xsave_area_matches_the_instruction`
+/// executes the instruction and compares.
+pub(super) fn image(features: Features, state: &State, rfbm: u64) -> alloc::vec::Vec<u8> {
+    let supported = xcr0_supported(features);
+    let rfbm = rfbm & supported;
+    let wide = features.long;
+    let count: u8 = if wide { 16 } else { 8 };
+    let mut out = alloc::vec![0u8; standard_size(supported) as usize];
+    let mut put = |at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
+    if rfbm & xcr0::X87 != 0 {
+        let x = &state.x87;
+        put(0, &x.control.to_le_bytes());
+        put(2, &x.status.to_le_bytes());
+        put(4, &[x.abridged_tag()]);
+        put(6, &x.last_op.to_le_bytes());
+        if wide {
+            put(8, &x.last_ip.to_le_bytes());
+            put(16, &x.last_dp.to_le_bytes());
+        } else {
+            put(8, &(x.last_ip as u32).to_le_bytes());
+            put(12, &x.last_cs.to_le_bytes());
+            put(16, &(x.last_dp as u32).to_le_bytes());
+            put(20, &x.last_ds.to_le_bytes());
+        }
+        for i in 0..8u8 {
+            let at = 32 + usize::from(i) * 16;
+            let value = x.raw(i);
+            put(at, &value.sig.to_le_bytes());
+            put(at + 8, &value.sign_exp.to_le_bytes());
+        }
+    }
+    if rfbm & (xcr0::SSE | xcr0::AVX) != 0 {
+        put(24, &state.sse.mxcsr.to_le_bytes());
+        put(28, &mxcsr::SUPPORTED.to_le_bytes());
+    }
+    if rfbm & xcr0::SSE != 0 {
+        for i in 0..count {
+            let at = 160 + usize::from(i) * 16;
+            let [lo, hi] = state.sse.get(i);
+            put(at, &lo.to_le_bytes());
+            put(at + 8, &hi.to_le_bytes());
+        }
+    }
+    for c in COMPONENTS.iter().filter(|c| rfbm & (1 << c.bit) != 0) {
+        let mut words = alloc::vec![0u64; (c.words)(count) as usize];
+        (c.save)(state, &mut words);
+        for (i, word) in words.into_iter().enumerate() {
+            put(c.offset as usize + 8 * i, &word.to_le_bytes());
+        }
+    }
+    let bv = in_use(state) & rfbm;
+    put(HEADER as usize, &bv.to_le_bytes());
+    out
+}
+
+/// `XINUSE` over every component, not restricted to `XCR0`. See the module
+/// documentation for why it is computed rather than tracked.
+fn in_use(state: &State) -> u64 {
+    let mut used = 0;
+    if state.x87 != X87::new() {
+        used |= xcr0::X87;
+    }
+    if state.sse.xmm != [[0; 2]; 16] {
+        used |= xcr0::SSE;
+    }
+    for c in COMPONENTS {
+        if (c.in_use)(state) {
+            used |= 1 << c.bit;
+        }
+    }
+    used
+}
+
+/// Why [`restore`] refused an area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refused {
+    /// Shorter than the components it is asked to restore need.
+    Short,
+    /// The header is not one `XRSTOR` would accept: a compacted area, a
+    /// component named that `rfbm` does not cover, or a reserved header byte
+    /// set.
+    Header,
+    /// `MXCSR` with a reserved bit set, which `XRSTOR` refuses with `#GP`.
+    Mxcsr,
+}
+
+/// Load the components `rfbm` names from a standard-format area into
+/// `state`, as `XRSTOR` does — what `X86::xrstor_area` does.
+///
+/// The layout [`image`] writes, and `XRSTOR`'s rules for it (*Intel SDM*
+/// volume 1 §13.8): a component whose `XSTATE_BV` bit is clear goes to its
+/// initial configuration rather than being read, `MXCSR` is loaded whenever
+/// SSE or AVX is requested, and the area is validated whole before anything
+/// changes. `rfbm` is masked with what the part supports, as for [`image`].
+/// Only the standard format: a compacted area (`XCOMP_BV[63]`) is refused.
+pub(super) fn restore(
+    features: Features,
+    state: &mut State,
+    area: &[u8],
+    rfbm: u64,
+) -> Result<(), Refused> {
+    let supported = xcr0_supported(features);
+    let rfbm = rfbm & supported;
+    let wide = features.long;
+    let count: u8 = if wide { 16 } else { 8 };
+    let need = COMPONENTS
+        .iter()
+        .filter(|c| rfbm & (1 << c.bit) != 0)
+        .map(|c| c.offset + c.size)
+        .fold(EXTENDED, u32::max) as usize;
+    if area.len() < need {
+        return Err(Refused::Short);
+    }
+    let q = |at: usize| u64::from_le_bytes(area[at..at + 8].try_into().unwrap_or([0; 8]));
+    let d = |at: usize| u32::from_le_bytes(area[at..at + 4].try_into().unwrap_or([0; 4]));
+    let w = |at: usize| u16::from_le_bytes([area[at], area[at + 1]]);
+    let header = HEADER as usize;
+    let xstate_bv = q(header);
+    if xstate_bv & !supported != 0 || q(header + 8) != 0 || q(header + 16) != 0 {
+        return Err(Refused::Header);
+    }
+    let new_mxcsr = if rfbm & (xcr0::SSE | xcr0::AVX) != 0 {
+        let value = d(24);
+        if value & !mxcsr::WRITABLE != 0 {
+            return Err(Refused::Mxcsr);
+        }
+        Some(value)
+    } else {
+        None
+    };
+    if rfbm & xcr0::X87 != 0 {
+        let mut x = X87::new();
+        if xstate_bv & xcr0::X87 != 0 {
+            x.control = w(0);
+            x.status = w(2);
+            x.last_op = w(6);
+            if wide {
+                x.last_ip = q(8);
+                x.last_dp = q(16);
+                x.last_cs = 0;
+                x.last_ds = 0;
+            } else {
+                x.last_ip = u64::from(d(8));
+                x.last_cs = w(12);
+                x.last_dp = u64::from(d(16));
+                x.last_ds = w(20);
+            }
+            for i in 0..8u8 {
+                let at = 32 + usize::from(i) * 16;
+                let p = x.phys(i);
+                x.regs[usize::from(p)] = F80::new(w(at + 8), q(at));
+            }
+            // After the status word and the registers, as `FXRSTOR`'s
+            // reading does: see `fpexec`'s `load_x87_image`.
+            x.set_abridged_tag(area[4]);
+        }
+        state.x87 = x;
+        state.x87.resummarise();
+    }
+    if rfbm & xcr0::SSE != 0 {
+        for (i, reg) in state
+            .sse
+            .xmm
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(count))
+        {
+            *reg = if xstate_bv & xcr0::SSE != 0 {
+                let at = 160 + i * 16;
+                [q(at), q(at + 8)]
+            } else {
+                [0; 2]
+            };
+        }
+    }
+    if let Some(value) = new_mxcsr {
+        state.sse.mxcsr = value;
+    }
+    for c in COMPONENTS.iter().filter(|c| rfbm & (1 << c.bit) != 0) {
+        if xstate_bv & (1 << c.bit) != 0 {
+            let words: alloc::vec::Vec<u64> = (0..(c.words)(count) as usize)
+                .map(|i| q(c.offset as usize + 8 * i))
+                .collect();
+            (c.load)(state, count, Some(&words));
+        } else {
+            (c.load)(state, count, None);
+        }
+    }
+    Ok(())
 }
 
 /// Which of the four instructions that write an area this is.

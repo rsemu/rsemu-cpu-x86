@@ -145,6 +145,8 @@ pub(super) struct HostExits {
     pub(super) mask: ExitMask,
     /// Which `INT n` vectors count as [`ExitReason::SYSCALL`].
     pub(super) vectors: VectorSet,
+    /// Whether a `SYSCALL` that exits still writes `RCX` and `R11`.
+    pub(super) syscall_writes: bool,
     /// The armed execution breakpoints as **inclusive** `(first, last)`
     /// linear-address pairs, sorted by `first`, duplicates allowed.
     ///
@@ -168,6 +170,12 @@ impl HostExits {
     #[inline]
     pub(super) fn exits(&self, reason: ExitReason) -> bool {
         self.mask.contains(reason)
+    }
+
+    /// Whether a `SYSCALL` that exits still makes its two register writes.
+    #[inline]
+    pub(super) fn syscall_writes(&self) -> bool {
+        self.syscall_writes
     }
 
     /// Whether any breakpoint is armed.

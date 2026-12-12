@@ -1254,13 +1254,13 @@ fn a_machine_file_names_the_core_gives_it_two_spaces_and_it_runs() {
 }
 
 /// A `cpu.x86` chunk from before XSAVE (v8), from before AVX (v9) and from
-/// before `RDTSCP` and `RDRAND` (v10) migrates to exactly
+/// before `RDTSCP`, `RDRAND` and the debug traps (v10) migrates to exactly
 /// what this build writes for the same processor.
 ///
 /// Every hop appended to the end of the chunk, so the older encodings are this
 /// one's prefix — which is what makes the fixture honest rather than a second
-/// reading of the same belief: v10 is the v11 bytes less `IA32_TSC_AUX` and
-/// the draw count, v9 those less the `YMM` upper
+/// reading of the same belief: v10 is the v11 bytes less `IA32_TSC_AUX`, the
+/// held-over debug traps and the draw count, v9 those less the `YMM` upper
 /// halves, v8 those less `XCR0`, and the steps must put back exactly what a
 /// processor that never had the instructions would hold.
 #[test]
@@ -1285,7 +1285,7 @@ fn an_older_chunk_migrates_to_what_this_build_writes() {
     let reader = StateReader::new(&bytes).unwrap();
     let (_, version, v11) = reader.load_raw("/cpu0").unwrap();
     assert_eq!(version, 11);
-    let v10 = &v11[..v11.len() - 8 - 8];
+    let v10 = &v11[..v11.len() - 8 - 4 - 8];
     let v9 = &v10[..v10.len() - 16 * 16];
     let v8 = &v9[..v9.len() - 8];
 

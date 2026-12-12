@@ -220,10 +220,15 @@
 //!   Vol 3A §20.2, §20.3). `CR4.VME`, `CR4.PVI` and the interrupt-redirection
 //!   bitmap are **not**, so `EFLAGS.VIF` and `VIP` still have no storage; a
 //!   monitor that wanted them would be told a mechanism exists behind them.
-//! - **No architectural debug breakpoints.** `DR0`-`DR7` round-trip; arming
-//!   one fires nothing. `TR6`/`TR7` likewise store and do nothing. The
-//!   *host's* execution breakpoints ([`X86::add_breakpoint`]) are a separate
-//!   mechanism and do fire — as an exit, not as a `#DB`.
+//! - **The debug registers fire, most of them.** `DR7` arms execution
+//!   breakpoints (a `#DB` fault before the instruction, `RF` to step over)
+//!   and data breakpoints on writes or on reads and writes (a `#DB` trap after
+//!   it), each at one, two, four or eight bytes, with `DR6` saying which;
+//!   single step sets `DR6.BS`. Not modelled: I/O breakpoints (`R/W = 10`
+//!   with `CR4.DE`), general detect (`DR7.GD`), the `RF` of 1 a delivered
+//!   fault pushes, and a task switch clearing the local enables.
+//!   `TR6`/`TR7` store and do nothing. The *host's* execution breakpoints
+//!   ([`X86::add_breakpoint`]) are a separate mechanism and fire as an exit.
 //! - **No alignment check.** `CR0.AM` and `EFLAGS.AC` have storage; no `#AC`
 //!   is ever raised.
 //! - **`LOCK` holds a bus lock, and against a *plain* store it still does
@@ -4291,6 +4296,119 @@ impl X86 {
         self.session.lock().host.vectors = vectors;
     }
 
+    /// Whether a `SYSCALL` that exits still writes `RCX` and `R11`; see
+    /// [`set_syscall_exit_writes`](X86::set_syscall_exit_writes).
+    #[must_use]
+    pub fn syscall_exit_writes(&self) -> bool {
+        self.session.lock().host.syscall_writes
+    }
+
+    /// Have a `SYSCALL` that leaves the core as [`ExitReason::SYSCALL`] still
+    /// make its two register writes: `RCX` the address of the next
+    /// instruction and `R11` the flags, as the instruction does on its way to
+    /// a kernel (*Intel SDM* volume 2, `SYSCALL`, "Operation").
+    ///
+    /// Off by default, which is the exit `docs/cpu/x86.md` describes: nothing
+    /// architectural changes and the host sees the registers the guest had.
+    /// A host standing in for a Linux kernel turns it on, because the kernel
+    /// it replaces is entered with those two registers already written — they
+    /// are the return address and flags its `SYSRET` and a `ptrace`
+    /// reader rely on, and a guest's own code may read them back after the
+    /// call. Nothing else of the instruction happens either way: no `LSTAR`,
+    /// `CS`, `SS` or `RFLAGS` mask. `SYSENTER` and `INT n` have no such
+    /// writes and are unaffected. Host configuration, like the mask: not in a
+    /// snapshot and not cleared by a reset.
+    pub fn set_syscall_exit_writes(&self, on: bool) {
+        self.session.lock().host.syscall_writes = on;
+    }
+
+    /// What `CPUID` would answer for `leaf` and `subleaf` right now, as
+    /// `[EAX, EBX, ECX, EDX]`, without executing it or touching the register
+    /// file.
+    ///
+    /// The same words the instruction loads — assembled from this core's
+    /// [`Features`], with the live parts (`OSXSAVE`, the XSAVE area sizes
+    /// `XCR0` decides, `NX` under `IA32_MISC_ENABLE`) read from the current
+    /// state — so a host computing `AT_HWCAP`, `/proc/cpuinfo` or a
+    /// hypervisor's `CPUID` table describes exactly the core the guest runs
+    /// on. All zeros on a part without `CPUID`.
+    #[must_use]
+    pub fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
+        if !self.cfg.features.extras_486 {
+            return [0; 4];
+        }
+        let apic = self.lines.has_local_controller();
+        let session = self.session.lock();
+        exec::cpuid_leaf(&self.cfg, &session.state, apic, leaf, subleaf)
+    }
+
+    /// The core's processor state as a **standard-format XSAVE area**, for
+    /// the components `rfbm` names — bit 0 the x87 unit, bit 1 the `XMM`
+    /// registers, bit 2 the `YMM` upper halves.
+    ///
+    /// What a kernel's `XSAVE64` would write into a zeroed area, built from
+    /// the same register reads the instruction makes: 512 bytes of the
+    /// `FXSAVE` image, the 64-byte header with `XSTATE_BV` saying which
+    /// components are not in their initial state, then the extended
+    /// components at their `CPUID` leaf `0Dh` offsets. The returned buffer is
+    /// as long as the largest area this part supports (`CPUID.(0Dh,0):ECX`),
+    /// so a component outside `rfbm` is present as zeros with its
+    /// `XSTATE_BV` bit clear.
+    ///
+    /// `rfbm` is masked with what the part supports and **not** with `XCR0`:
+    /// a host building a signal frame passes the guest's `XCR0` itself. On a
+    /// part with long mode the image is the 64-bit form — sixteen `XMM`
+    /// registers, eight-byte x87 instruction and data pointers — and on one
+    /// without it the 32-bit form with selectors. On a part without XSAVE
+    /// only the legacy region is filled, which is `FXSAVE`'s image.
+    #[must_use]
+    pub fn xsave_area(&self, rfbm: u64) -> Vec<u8> {
+        let features = self.xsave_features();
+        let session = self.session.lock();
+        xsave::image(features, &session.state, rfbm)
+    }
+
+    /// Load the components `rfbm` names from a standard-format XSAVE area —
+    /// the converse of [`xsave_area`](X86::xsave_area), with `XRSTOR`'s rules.
+    ///
+    /// A component whose `XSTATE_BV` bit is clear goes to its initial
+    /// configuration rather than being read; `MXCSR` is loaded whenever the
+    /// SSE or AVX component is requested; and the area is checked whole
+    /// before anything changes, so a refused one leaves the core as it was.
+    /// `rfbm` is masked as for `xsave_area`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::State`] if the area is shorter than the requested components
+    /// need, is in the compacted format, names a component this part does not
+    /// have, has a reserved header byte set, or has a reserved `MXCSR` bit
+    /// set — each of which `XRSTOR` refuses with `#GP`.
+    pub fn xrstor_area(&self, area: &[u8], rfbm: u64) -> Result<()> {
+        let features = self.xsave_features();
+        let mut session = self.session.lock();
+        let mut state = session.state.clone();
+        xsave::restore(features, &mut state, area, rfbm).map_err(|why| {
+            Error::State(alloc::format!(
+                "not an XSAVE area this core restores: {why:?}"
+            ))
+        })?;
+        session.state.x87 = state.x87;
+        session.state.sse = state.sse;
+        Ok(())
+    }
+
+    /// The features the two XSAVE-area methods describe the state with: this
+    /// part's, with the XSAVE feature set assumed for a part with `FXSR` and
+    /// not XSAVE, whose area is then the legacy region alone.
+    fn xsave_features(&self) -> Features {
+        let mut features = self.cfg.features;
+        if !features.xsave && features.fxsr {
+            features.xsave = true;
+            features.avx = false;
+        }
+        features
+    }
+
     /// Seed the generator `RDRAND` and `RDSEED` draw from, and start it over.
     ///
     /// A core built from a machine description is seeded at realize from its
@@ -4535,7 +4653,8 @@ pub static CLASS: DeviceClass = DeviceClass {
     // 9: `XCR0`, appended. Guest-visible through `XGETBV` and through the
     //    size `CPUID` leaf `0Dh` reports.
     // 10: bits 255:128 of the sixteen `YMM` registers, appended.
-    // 11: `IA32_TSC_AUX` and how far the `RDRAND` stream has drawn,
+    // 11: `IA32_TSC_AUX`, the debug-exception conditions held over an
+    //     interrupt shadow, and how far the `RDRAND` stream has drawn,
     //     appended.
     version: 11,
     summary: "Intel x86 CPU core: 8086/8088 real mode, 80386/80486 protected mode, or x86-64",
@@ -4900,8 +5019,9 @@ pub fn register_classes(reg: &mut Registry) -> Result<()> {
 /// - **v9 → v10**, AVX: the sixteen `YMM` upper halves, zero. A v9 build had
 ///   no VEX encoding, so no instruction could have written them.
 /// - **v10 → v11**: `IA32_TSC_AUX`, zero (its reset value, and a v10 build
-///   had no `WRMSR` of it), and no `RDRAND` draws, which a v10 build could
-///   not make.
+///   had no `WRMSR` of it); no debug trap held over a shadow, which a v10
+///   build dropped rather than held; and no `RDRAND` draws, which a v10
+///   build could not make.
 ///
 /// `cpu.i8086` shares the encoding but is not bumped alongside, as it was
 /// not for the `MTRR` appends before these; it has no step here.
@@ -4927,6 +5047,7 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
         out.write_u64(0)?;
+        out.write_u32(0)?;
         out.write_u64(0)
     })
 }
@@ -5272,10 +5393,11 @@ impl Device for X86 {
             w.write_u64(reg[0])?;
             w.write_u64(reg[1])?;
         }
-        // `IA32_TSC_AUX` and the `RDRAND` stream's position as a draw count
-        // — appended, and written whatever the features say, for the
-        // reasons above.
+        // `IA32_TSC_AUX`, the debug traps owed past an interrupt shadow, and
+        // the `RDRAND` stream's position as a draw count — appended, and
+        // written whatever the features say, for the reasons above.
         w.write_u64(state.sys.tsc_aux)?;
+        w.write_u32(state.pending_db)?;
         w.write_u64(state.rng_draws)?;
         Ok(())
     }
@@ -5450,6 +5572,7 @@ impl Device for X86 {
             *ymm_hi = [lo, hi];
         }
         state.sys.tsc_aux = r.read_u64()?;
+        state.pending_db = r.read_u32()?;
         // The seed is this core's configuration, not the snapshot's: the
         // stream restarts from it and moves on by the draws the snapshot
         // says were made (`core::rand`'s contract, point 2).

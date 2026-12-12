@@ -981,6 +981,12 @@ fn admit(at: &mut Boundary, exec: &mut Exec<'_>, pc: u64) -> Admit {
         || st.wait_for_sipi
         || st.int_shadow
         || st.regs.eflags & flags::TF != 0
+        // The architectural debug breakpoints are checked per instruction and
+        // per access by the interpreter, and `RF` is cleared by it: a block
+        // runs only when none is armed and none is being stepped over.
+        || st.regs.eflags & flags::RF != 0
+        || st.sys.dr[7] & super::prot::dr7::ENABLES != 0
+        || st.pending_db != 0
     {
         return Admit::Interpret;
     }
