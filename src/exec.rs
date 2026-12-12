@@ -5017,16 +5017,25 @@ impl<'a> Exec<'a> {
     /// - The two corrections are **one** arithmetic operation, not two. The
     ///   value added or subtracted is `0x00`, `0x06`, `0x60` or `0x66`, and
     ///   the officially undefined overflow flag is that single operation's.
-    /// - The high correction's threshold **moves with the auxiliary carry**:
-    ///   `AL > 0x9f` when `AF` is set, `AL > 0x99` when it is not. So `daa` on
-    ///   `AL = 0x9a` with `AF` set corrects only the low digit, where the
-    ///   published algorithm would correct both. Sixty-odd vectors per opcode
-    ///   turn on it.
+    /// - On an **8086 or 8088** the high correction's threshold **moves with
+    ///   the auxiliary carry**: `AL > 0x9f` when `AF` is set, `AL > 0x99`
+    ///   when it is not. So `daa` on `AL = 0x9a` with `AF` set corrects only
+    ///   the low digit, where the published algorithm would correct both.
+    ///   Sixty-odd vectors per opcode turn on it.
+    ///
+    /// The later parts follow the published algorithm instead — *Intel SDM*
+    /// volume 2, `DAA` and `DAS`, "Operation": the high correction is
+    /// `old AL > 99H or old CF`, whatever `AF` says. Measured on an x86-64
+    /// part (AMD Zen 5, in a 32-bit process) over every `AL`, `AF` and `CF`:
+    /// `daa` on `0x9a` with `AF` set gives `0x00` with `CF` set, and the 162
+    /// inputs where the two rules differ all go the SDM's way.
+    /// [`Variant::bcd_threshold_follows_af`] is where the part decides.
     fn decimal_adjust(&mut self, subtract: bool) {
         let al = self.state.regs.byte(0);
         let auxiliary = self.flag(flags::AF);
         let low = (al & 0x0f) > 9 || auxiliary;
-        let threshold = if auxiliary { 0x9f } else { 0x99 };
+        let early = self.variant().bcd_threshold_follows_af();
+        let threshold = if auxiliary && early { 0x9f } else { 0x99 };
         let high = self.flag(flags::CF) || al > threshold;
         let correction = u64::from(if low { 0x06u8 } else { 0x00 })
             + u64::from(if high { 0x60u8 } else { 0x00 });
@@ -5038,8 +5047,14 @@ impl<'a> Exec<'a> {
         self.state.regs.set_byte(0, adjusted as u8);
         // The carry and the auxiliary carry are the *conditions*, not the
         // arithmetic's — a correction that happens not to carry still sets
-        // them.
-        self.set_flag(flags::CF, high);
+        // them. On the later parts `DAS` keeps one piece of arithmetic in its
+        // carry: the borrow out of the low correction, `AL - 6` below zero,
+        // which the SDM's "CF ← old_CF or (Borrow from AL ← AL − 6)" leaves
+        // standing when the high correction is not made, and which the
+        // measured `das` on `AL = 0x00` with `AF` set reports (`0xfa`, `CF`
+        // set).
+        let borrow = subtract && !early && low && al < 6;
+        self.set_flag(flags::CF, high || borrow);
         self.set_flag(flags::AF, low);
     }
 

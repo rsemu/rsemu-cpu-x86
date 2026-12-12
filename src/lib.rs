@@ -1169,6 +1169,23 @@ impl Variant {
         matches!(self, Variant::I80386 | Variant::I80486 | Variant::X86_64)
     }
 
+    /// Whether `DAA` and `DAS` move their high-digit threshold with `AF` —
+    /// `AL > 0x9f` with it set, `AL > 0x99` without — as the 8086 and 8088
+    /// do, rather than testing `AL > 0x99` alone as the *Intel SDM*'s
+    /// algorithm does.
+    ///
+    /// The first is measured: every one of `SingleStepTests/8088`'s `DAA`
+    /// and `DAS` vectors turns on it. The second is the documented IA-32
+    /// rule and what an x86-64 part does in a 32-bit process, measured over
+    /// all 2048 inputs. The 386 and 486 get it too: there is no hardware
+    /// corpus for either, and the documented rule is the one published for
+    /// every part since — so the 386 run of the 8088 corpus lists `27` and
+    /// `2F` among its documented differences.
+    #[must_use]
+    pub const fn bcd_threshold_follows_af(self) -> bool {
+        matches!(self, Variant::I8086 | Variant::I8088)
+    }
+
     /// How this part's translation-lookaside buffers are arranged.
     ///
     /// Here and not in [`Features`] on purpose: §6.1.1's lattice is what

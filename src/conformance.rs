@@ -76,14 +76,14 @@
 //! And as an **80386**, in real mode, on the same vectors:
 //!
 //! ```text
-//! conformance (80386): 2650981 of 3007000 vectors passed across 323 opcode
+//! conformance (80386): 2621444 of 3007000 vectors passed across 323 opcode
 //!                      files (registers, memory and the operand bus trace)
 //! ```
 //!
 //! There is no hardware corpus for a 386, so this is the closest honest
 //! substitute for one: the 8088's vectors replayed on the later part, with
 //! every disagreement traced to a documented difference between them rather
-//! than waved away. [`DIFFERENCES_386`] is that list — six categories, 70
+//! than waved away. [`DIFFERENCES_386`] is that list — seven categories, 72
 //! opcode files — and an opcode failing outside it fails the test. What the
 //! second run gates is the 16-bit real-mode path of the 32-bit core, which is
 //! where a firmware image spends its first few million instructions.
@@ -829,11 +829,11 @@ fn strip_prefetch(got: Vec<Access>, want: &[Access]) -> Vec<Access> {
 /// here is a gap to be closed, and closing any of it would make the core
 /// *less* like a 386. What it is instead is the complete list of places the
 /// two parts differ on the same bytes, each one traced to a statement in the
-/// *80386 Programmer's Reference Manual* — six categories, and every opcode
+/// *80386 Programmer's Reference Manual* or the SDM — seven categories, and every opcode
 /// the measurement flags falls into one of them. An opcode failing outside
 /// this list is a real defect and fails the test.
 ///
-/// The six, with the manual's reason:
+/// The seven, with the manual's reason:
 ///
 /// 1. **Reassigned encodings.** The 80186 spent the sixteen jump aliases at
 ///    `60`-`6F` on `PUSHA` through `OUTSW`, `C0`/`C1` on the immediate shifts
@@ -856,6 +856,12 @@ fn strip_prefetch(got: Vec<Access>, want: &[Access]) -> Vec<Access> {
 ///    offset within the segment; a 386 checks the limit and raises `#GP(0)`.
 ///    Every one of the single-vector entries below is this, and each was
 ///    inspected individually rather than assumed.
+/// 7. **`DAA` and `DAS`.** The 8088 moves the high correction's threshold
+///    with `AF`; the published IA-32 algorithm (*Intel SDM* volume 2, `DAA`,
+///    `DAS`, "Operation") tests `AL > 99H` alone, and `DAS` keeps the borrow
+///    out of its low correction in `CF`. Measured on an x86-64 part over all
+///    2048 inputs; the 32-bit parts here follow it
+///    ([`Variant::bcd_threshold_follows_af`](super::Variant::bcd_threshold_follows_af)).
 const DIFFERENCES_386: &[(&str, &str)] = &[
     // 1. Encodings the 80186 and 80386 reassigned.
     ("60", "PUSHA, not an alias of JO"),
@@ -985,6 +991,15 @@ const DIFFERENCES_386: &[(&str, &str)] = &[
         "OUT DX,AX with DX at 0xffff: an 8088 drives two byte cycles and the \
          second wraps to port 0, while a 32-bit part drives one word cycle \
          that runs off the top of the I/O space",
+    ),
+    // 7. The decimal adjustments.
+    (
+        "27",
+        "DAA follows the SDM's rule, AL > 99H, not the 8088's AF-dependent threshold",
+    ),
+    (
+        "2F",
+        "DAS likewise, and keeps the borrow out of the low correction in CF",
     ),
 ];
 

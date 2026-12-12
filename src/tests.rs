@@ -14558,3 +14558,5 @@ mod local_apic;
 mod avx2;
 /// BMI1 and BMI2, in their own file: `tests/bmi.rs`.
 mod bmi;
+/// What a user-mode host needs beyond the instruction set: `tests/parity.rs`.
+mod parity;
