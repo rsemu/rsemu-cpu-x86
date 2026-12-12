@@ -106,6 +106,16 @@ impl Pc {
     /// The same core with a narrowed extension set — a 486 with no
     /// floating-point unit, say.
     pub fn with_features(variant: Variant, features: Features) -> Pc {
+        Pc::with_config(
+            Config::default()
+                .with_variant(variant)
+                .with_features(features),
+        )
+    }
+
+    /// The same machine around a core built from `config` whole — for the
+    /// settings that are not features, such as the counter's rate.
+    pub fn with_config(config: Config) -> Pc {
         let ram = Arc::new(RamStore::new(0x40_0000));
         let rom = Arc::new(RamStore::new(0x1_0000));
         let mem = AddressSpace::new("mem", 32);
@@ -122,11 +132,7 @@ impl Pc {
             .map(Region::ram("ports", ports.clone()), 0)
             .expect("64 KiB fits in 16 bits");
 
-        let cpu = Arc::new(X86::new(
-            Config::default()
-                .with_variant(variant)
-                .with_features(features),
-        ));
+        let cpu = Arc::new(X86::new(config));
         cpu.attach_space(Arc::new(mem));
         cpu.attach_io_space(Arc::new(io));
         Pc {

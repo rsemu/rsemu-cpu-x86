@@ -5678,10 +5678,14 @@ impl<'a> Exec<'a> {
     /// only place the XSAVE area's layout is described, so the maximum rises
     /// to `0Dh` and the leaves in between answer "nothing here".
     ///
-    /// The one thing said about that counter beyond its existence is the
-    /// **invariant-TSC bit** in leaf `8000_0007`, and it is said for the same
-    /// reason as everything else here: the counter runs at the board's rate
-    /// whatever state the processor is in, `HLT` included.
+    /// What is said about that counter beyond its existence is the
+    /// **invariant-TSC bit** in leaf `8000_0007`, said for the same reason as
+    /// everything else here: the counter runs at the board's rate whatever
+    /// state the processor is in, `HLT` included. And, when the board
+    /// declared that rate ([`Config::tsc_hz`]), the rate itself, in leaves
+    /// `15h` and `16h` — the maximum basic leaf rising to `16h` for them —
+    /// which is what lets a guest's clock read the counter without a system
+    /// call rather than calibrate it against a timer it may not have.
     ///
     /// `FPU`, `MMX`, `FXSR`, `SSE`, `SSE2` and `CX8` **are** reported now, as
     /// are the leaf-1 `ECX` extensions from `SSE3` on, and each is reported
@@ -5838,8 +5842,16 @@ pub(super) fn cpuid_leaf(
         //
         // Without XSAVE the maximum is the highest leaf that has something to
         // say: 7 when any structured extended feature is present, 1 otherwise.
+        //
+        // A declared time-stamp-counter rate raises it past all of those, to
+        // `16h`: leaves `15h` and `16h` are where the rate is said, and
+        // everything between `0Eh` and `14h` describes a feature this core
+        // does not have and answers zero, which is what each of them says
+        // when absent.
         let leaf7 = structured_extended(features);
-        let max_basic: u32 = if features.xsave {
+        let max_basic: u32 = if cfg.tsc_hz != 0 {
+            0x16
+        } else if features.xsave {
             0xd
         } else if leaf7 != (0, 0, 0) {
             7
@@ -5881,6 +5893,39 @@ pub(super) fn cpuid_leaf(
             0xd if leaf <= max_basic => {
                 let (a, b, c, d) = xsave_leaf;
                 set(a, b, c, d)
+            }
+            // Leaf `15h`, the time-stamp counter against the core crystal:
+            // `EAX` the denominator, `EBX` the numerator, `ECX` the crystal
+            // in Hz, so that the counter's rate is `ECX × EBX ÷ EAX` (*Intel
+            // SDM* volume 1 table 21-53 in the 093 edition; volume 3B
+            // §22.7.3's equation). [`Config::tsc_ratio`] picks a pair whose
+            // product is the declared rate exactly, and a rate it cannot
+            // express reports `EBX = 0`, the leaf's own "not enumerated".
+            //
+            // The crystal is not a second clock: this core has one, the
+            // domain its ticks are counted in, and the counter is that
+            // domain's count. Reporting the rate as its own crystal at a
+            // ratio of one is therefore the literal description, and the
+            // ratio rises above one only where the rate does not fit the
+            // thirty-two-bit `ECX`.
+            0x15 if leaf <= max_basic => match cfg.tsc_ratio() {
+                Some((numerator, crystal)) => set(1, numerator, crystal, 0),
+                None => set(0, 0, 0, 0),
+            },
+            // Leaf `16h`, the processor's nominal frequencies in MHz, each
+            // sixteen bits: base, maximum and bus (reference). Base and
+            // maximum are both the counter's rate, because the invariant
+            // counter runs at the base frequency and this core has no turbo
+            // to run above it; the bus is the crystal leaf `15h` reports.
+            // The SDM calls the leaf descriptive — "for the display of
+            // processor information" — and a zero field "not supported",
+            // which is what a sub-megahertz rate truncates to (table 21-54).
+            0x16 if leaf <= max_basic => {
+                let base = (cfg.tsc_hz / 1_000_000).min(0xffff) as u32;
+                let bus = cfg
+                    .tsc_ratio()
+                    .map_or(0, |(_, crystal)| (crystal / 1_000_000).min(0xffff));
+                set(base, base, bus, 0)
             }
             // The extended leaves. Their existence is announced by leaf
             // `8000_0000` returning a value above itself, which is how a guest

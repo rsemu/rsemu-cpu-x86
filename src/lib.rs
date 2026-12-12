@@ -1422,6 +1422,32 @@ pub struct Config {
     /// This core's identity in `MemAttrs::requester`, for an IOMMU or a
     /// per-master filter.
     pub requester: RequesterId,
+    /// The rate the time-stamp counter advances at, in Hz — which is the
+    /// rate of the clock domain this core is on, because `RDTSC` reads that
+    /// domain's tick count one for one (`exec::State::tsc`). Zero, the
+    /// default, is "nobody said": `CPUID` then reports no frequency at all.
+    ///
+    /// # Why a frequency and no divisor
+    ///
+    /// The AArch64 core's generic timer has `cntfrq` *and* `cntdiv`, because
+    /// its counter is a separate oscillator the core's ticks are divided down
+    /// to. The x86 counter is not: since the invariant TSC it is the
+    /// crystal's count, and in this core the crystal *is* the clock domain —
+    /// one tick, one count, with `WRMSR IA32_TIME_STAMP_COUNTER` and an engine
+    /// hand-over moving it exactly (`State::set_tsc`). So the only number the
+    /// board owes is the one it already declared for the domain, and the
+    /// relationship is the exact integer one: a ratio of one. A divisor would
+    /// make a write to the counter round, which nothing on the guest side
+    /// expects.
+    ///
+    /// Non-zero, it is reported in `CPUID` leaf `15h` as a crystal and a
+    /// ratio whose product is exactly this number, and in leaf `16h` in whole
+    /// MHz (*Intel SDM* volume 1, `CPUID.15H` and `CPUID.16H`; volume 3B
+    /// §22.7.3's equation). [`X86::from_props`] refuses a rate those two leaves
+    /// cannot carry — see [`Config::tsc_ratio`]; one set through
+    /// [`with_tsc_hz`](Config::with_tsc_hz) that leaf `15h` cannot express
+    /// leaves that leaf reporting no ratio.
+    pub tsc_hz: u64,
 }
 
 impl Config {
@@ -1430,6 +1456,7 @@ impl Config {
         variant: Variant::I8088,
         features: Features::NONE,
         requester: RequesterId::ANONYMOUS,
+        tsc_hz: 0,
     };
 
     /// An 8086: 16-bit bus, six-byte queue.
@@ -1484,6 +1511,47 @@ impl Config {
     pub const fn with_features(mut self, features: Features) -> Self {
         self.features = features;
         self
+    }
+
+    /// Same configuration, with the time-stamp counter declared to run at
+    /// `hz` — the core's clock-domain rate. Zero reports none. See
+    /// [`Config::tsc_hz`].
+    #[must_use]
+    pub const fn with_tsc_hz(mut self, hz: u64) -> Self {
+        self.tsc_hz = hz;
+        self
+    }
+
+    /// The highest rate [`Config::tsc_hz`] may name: the largest whose whole
+    /// MHz fit `CPUID` leaf `16h`'s sixteen-bit base-frequency field.
+    pub const MAX_TSC_HZ: u64 = 65_536_000_000 - 1;
+
+    /// `CPUID` leaf `15h`'s `(EBX, ECX)` for [`Config::tsc_hz`]: a numerator
+    /// and a crystal frequency in Hz whose product is the rate exactly, with
+    /// a denominator (`EAX`) of one.
+    ///
+    /// The crystal is the rate itself wherever that fits the thirty-two-bit
+    /// `ECX` — a ratio of one — and otherwise the rate divided by the
+    /// smallest whole number that both makes it fit and divides it, so that
+    /// `ECX × EBX ÷ EAX` (*Intel SDM* volume 3B §22.7.3) gives the rate back
+    /// with nothing lost. `None` when no frequency is declared, when it is
+    /// above [`Config::MAX_TSC_HZ`], or when no such divisor exists below
+    /// 4096 — a rate that is prime and above four gigahertz, say, which no
+    /// pair of thirty-two-bit integers multiplies to.
+    #[must_use]
+    pub const fn tsc_ratio(self) -> Option<(u32, u32)> {
+        let hz = self.tsc_hz;
+        if hz == 0 || hz > Config::MAX_TSC_HZ {
+            return None;
+        }
+        let mut k = hz.div_ceil(u32::MAX as u64);
+        while k < 4096 {
+            if hz.is_multiple_of(k) {
+                return Some((k as u32, (hz / k) as u32));
+            }
+            k += 1;
+        }
+        None
     }
 
     /// The bits the flags register has storage for on **this instance**.
@@ -3108,6 +3176,7 @@ impl X86 {
         // looked up with `BindCtx::space_named`.
         let iospace = r.optional_str("iospace")?.unwrap_or("").to_string();
         let seed = r.or("seed", 0u64)?;
+        let tsc_hz = r.or("tsc-hz", 0u64)?;
         // The lattice's per-instance half (`ROADMAP.md` §6.1.1): the variant
         // name expands to a preset, and a machine description may switch an
         // extension off to model a part that lacked it. Switching one *on*
@@ -3223,11 +3292,39 @@ impl X86 {
         }
         features.validate()?;
         r.finish()?;
-        let mut cpu = X86::new(Config {
+        let config = Config {
             variant,
             features,
             requester: RequesterId::ANONYMOUS,
-        });
+            tsc_hz,
+        };
+        if tsc_hz != 0 {
+            // A frequency is reported through `CPUID` about the counter
+            // `CPUID.01H:EDX.TSC` announces, so a part with neither has
+            // nowhere to say it — and saying it nowhere while accepting it is
+            // the silently ignored property `r.finish()` exists to prevent.
+            if !features.extras_486 || !features.msr {
+                return Err(Error::Property(alloc::format!(
+                    "`tsc-hz` is reported through CPUID about the time-stamp counter, \
+                     and this `{}` has {}",
+                    variant.name(),
+                    if features.extras_486 {
+                        "no time-stamp counter (`msr = false`)"
+                    } else {
+                        "no CPUID"
+                    }
+                )));
+            }
+            if config.tsc_ratio().is_none() {
+                return Err(Error::Property(alloc::format!(
+                    "`tsc-hz = {tsc_hz}` cannot be reported exactly: CPUID leaf 16h holds \
+                     at most {} Hz, and leaf 15h needs the rate to be a 32-bit crystal \
+                     frequency times a whole ratio below 4096",
+                    Config::MAX_TSC_HZ
+                )));
+            }
+        }
+        let mut cpu = X86::new(config);
         cpu.iospace = iospace;
         cpu.engine = engine;
         cpu.seed = seed;
@@ -4850,6 +4947,13 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "the RDRAND/RDSEED generator's seed, mixed with the instance path \
                       (default 0)",
+        },
+        PropertySpec {
+            name: "tsc-hz",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "the time-stamp counter's rate in Hz, which is the core's clock-domain \
+                      rate; reported in CPUID leaves 15h and 16h (default 0: not reported)",
         },
         PropertySpec {
             name: "mmx",

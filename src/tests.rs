@@ -14567,3 +14567,5 @@ mod avx2;
 mod bmi;
 /// What a user-mode host needs beyond the instruction set: `tests/parity.rs`.
 mod parity;
+/// The counter's declared rate and `RDPID`: `tests/timekeeping.rs`.
+mod timekeeping;
