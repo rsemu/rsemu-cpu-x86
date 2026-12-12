@@ -134,6 +134,20 @@ rsemu-ir = ["dep:rsemu-ir"]
 # The optional dependency on `rsemu-jit`, turned on by the features that need it.
 rsemu-jit = ["dep:rsemu-jit"]
 
+[[bench]]
+# What the x86 frontend's three policies bought, one mechanism at a time
+# (ROADMAP.md §9.1), against the same interpreter the differential harness uses
+# as its oracle. Two of the columns exist only because x86 exists: flag elision,
+# which is what makes the IR's "flags are ordinary temporaries" decision cheaper
+# than eager packing rather than dearer, and the in-block self-modifying-code
+# guard, which is what makes a coherent instruction cache architectural without
+# ending a block at every store. `harness = false` because libtest's bench
+# harness is nightly-only and this project is stable. Moved here from rsemu
+# with the split (docs/split/design.md §1.3, the `benches/` row).
+name             = "x86_dispatch"
+harness          = false
+required-features = ["jit", "cpu-x86-lift"]
+
 [lints.rust]
 # Scoped `#[allow(unsafe_code)]` only in the subsystems rsemu's CLAUDE.md lists.
 unsafe_code       = "deny"
