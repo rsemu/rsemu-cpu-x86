@@ -177,9 +177,10 @@
 //! `--interp` prints a different table — the interpreter alone, in three
 //! worlds — and is described at `interpreter_table`.
 //!
-//! What a wired local APIC costs an instruction is a row for `rsemu-dev-pc`,
-//! which owns the APIC and depends on this crate; that option stayed behind
-//! when this benchmark moved here from rsemu.
+//! What a wired local APIC costs an instruction is `rsemu-dev-pc`'s
+//! `x86_apic_dispatch`, since that crate owns the APIC and depends on this
+//! one (it was `--apic` while this benchmark lived in rsemu). It copies these
+//! workloads, so a change to one belongs there too.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
