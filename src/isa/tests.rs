@@ -57,6 +57,7 @@ fn every_declared_operation_is_reachable() {
                 || GROUP7_XCR.iter().any(|i| i.op == op)
                 || GROUP7_RM7.iter().any(|i| i.op == op)
                 || GROUP9_REG.iter().any(|i| i.op == op)
+                || GROUP9_RDPID.op == op
                 || GROUP15_66.iter().any(|i| i.op == op)
                 || GROUP15_F3_REG.iter().any(|i| i.op == op)
                 || GROUP12.iter().any(|i| i.op == op)

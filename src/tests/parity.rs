@@ -176,11 +176,7 @@ fn group_15_decodes_each_prefix_as_its_own_instruction() {
     assert_eq!(decode(&[0x0f, 0xc7, 0xf8]), Op::RDSEED);
     assert_eq!(decode(&[0xf3, 0x0f, 0xc7, 0xf0]), Op::UD, "NFx");
     assert_eq!(decode(&[0xf2, 0x0f, 0xc7, 0xf8]), Op::UD, "NFx");
-    assert_eq!(
-        decode(&[0xf3, 0x0f, 0xc7, 0xf8]),
-        Op::UD,
-        "RDPID is not here"
-    );
+    assert_eq!(decode(&[0xf3, 0x0f, 0xc7, 0xf8]), Op::RDPID, "F3 /7");
     assert_eq!(
         decode(&[0x0f, 0xc7, 0x08]),
         Op::CMPXCHG8B,
