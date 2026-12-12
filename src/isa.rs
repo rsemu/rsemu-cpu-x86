@@ -1061,6 +1061,16 @@ const LOWERCASE: &[(&str, &str)] = &[
     ("XSAVEC", "xsavec"),
     ("XSAVEOPT", "xsaveopt"),
     ("XSETBV", "xsetbv"),
+    ("CLFLUSH", "clflush"),
+    ("CLFLUSHOPT", "clflushopt"),
+    ("CLWB", "clwb"),
+    ("RDFSBASE", "rdfsbase"),
+    ("RDGSBASE", "rdgsbase"),
+    ("WRFSBASE", "wrfsbase"),
+    ("WRGSBASE", "wrgsbase"),
+    ("RDRAND", "rdrand"),
+    ("RDSEED", "rdseed"),
+    ("RDTSCP", "rdtscp"),
     // The x87 unit.
     ("F2XM1", "f2xm1"),
     ("FABS", "fabs"),
@@ -1745,6 +1755,18 @@ define_ops! {
     XSAVEC = "save the selected state components in the compacted format",
     XSAVEOPT = "save the selected state components, skipping any known unmodified",
     XSETBV = "write EDX:EAX to the extended control register ECX names (XCR0)",
+
+    // ---- Cache-line management, the random-number generators, RDTSCP ----
+    CLFLUSH = "flush the cache line containing the operand",
+    CLFLUSHOPT = "flush the cache line containing the operand, weakly ordered",
+    CLWB = "write the cache line containing the operand back, keeping it",
+    RDFSBASE = "read the FS base into a general register",
+    RDGSBASE = "read the GS base into a general register",
+    WRFSBASE = "write a general register to the FS base",
+    WRGSBASE = "write a general register to the GS base",
+    RDRAND = "read a random number into a general register, CF set when valid",
+    RDSEED = "read a random seed into a general register, CF set when valid",
+    RDTSCP = "read the time-stamp counter into EDX:EAX and IA32_TSC_AUX into ECX",
 
     // ---- x87 -------------------------------------------------------------
     F2XM1 = "replace ST(0) with 2 to the ST(0), minus one",
@@ -5281,6 +5303,46 @@ pub static GROUP9: [Insn; 8] = {
     t
 };
 
+/// `0F C7` with `mod == 11`: the two random-number instructions, each into a
+/// general register at the operand size — sixteen bits with a `66`, sixty-four
+/// with `REX.W` (*Intel SDM* volume 2 table A-6, group 9, and the `RDRAND` and
+/// `RDSEED` pages).
+///
+/// Both are written `NFx 0F C7 /n`: an `F2` or `F3` in front is not allowed,
+/// and the decoder makes that `#UD` ([`decode_stream_as`]). `F3 0F C7 /7` is
+/// `RDPID`, which this core does not have.
+pub static GROUP9_REG: [Insn; 8] = {
+    let mut t = [UNASSIGNED; 8];
+    t[6] = Insn::new(Op::RDRAND, Arg::Ev, Arg::None, Grp::None, Class::Documented);
+    t[7] = Insn::new(Op::RDSEED, Arg::Ev, Arg::None, Grp::None, Class::Documented);
+    t
+};
+
+/// `0F 01 /7` with `mod == 11`, indexed by the ModRM **r/m** field: `SWAPGS`
+/// at `F8` and `RDTSCP` at `F9` (*Intel SDM* volume 2 table A-6, group 7).
+///
+/// `INVLPG` has no register form, so its register encodings were free, as
+/// [`GROUP7_XCR`]'s were for `LGDT`. The other six (`MONITORX`, `CLZERO` and
+/// friends on AMD parts) are extensions this core does not have.
+pub static GROUP7_RM7: [Insn; 8] = {
+    let mut t = [UNASSIGNED; 8];
+    t[0] = Insn::new(
+        Op::SWAPGS,
+        Arg::None,
+        Arg::None,
+        Grp::None,
+        Class::Documented,
+    );
+    t[1] = Insn::new(
+        Op::RDTSCP,
+        Arg::None,
+        Arg::None,
+        Grp::None,
+        Class::Documented,
+    );
+    t
+};
+
 /// `66 0F 71`: Intel's group 12 — the word shifts by an immediate count.
 ///
 /// The three assigned extensions are 2, 4 and 6, and the gaps between them are
@@ -5389,31 +5451,96 @@ pub static GROUP15: [Insn; 8] = [
         Grp::None,
         Class::Documented,
     ),
-    // `CLFLUSH`, which this core does not have.
-    UNASSIGNED,
+    // `CLFLUSH` — a byte operand, whose cache line is flushed. Gated by
+    // `Features::clflush` at execution, like every other extension here.
+    Insn::new(Op::CLFLUSH, Arg::M, Arg::None, Grp::None, Class::Documented),
 ];
 
+/// `66 0F AE` with `mod != 11`: the two cache-line instructions that share
+/// group 15's last two extensions with `XSAVEOPT` and `CLFLUSH`, told apart
+/// from them by the `66` prefix alone (*Intel SDM* volume 2 table A-6, group
+/// 15, and the `CLWB` and `CLFLUSHOPT` pages: `66 0F AE /6` and
+/// `66 0F AE /7`).
+///
+/// Every other extension is **undefined** with a `66` in front. The SDM
+/// writes the unprefixed members `NP 0F AE /n` — `66`, `F2` and `F3` "not
+/// allowed", either `#UD` or a different instruction — and silicon agrees: on
+/// the host this was written on, an x86-64 part, `66 0F AE /0` through `/5`
+/// each raised `#UD` (`SIGILL`) and wrote nothing. Treating the prefix as an
+/// operand-size override instead, as this table's absence once did, made
+/// `CLWB` execute as `XSAVEOPT` and write 512 bytes and more over the line it
+/// was meant to write back.
+pub static GROUP15_66: [Insn; 8] = {
+    let mut t = [UNASSIGNED; 8];
+    t[6] = Insn::new(Op::CLWB, Arg::M, Arg::None, Grp::None, Class::Documented);
+    t[7] = Insn::new(
+        Op::CLFLUSHOPT,
+        Arg::M,
+        Arg::None,
+        Grp::None,
+        Class::Documented,
+    );
+    t
+};
+
+/// `F3 0F AE` with `mod == 11`: the four FSGSBASE instructions, each
+/// `Ry` — a general register at four bytes, or eight with `REX.W` (*Intel
+/// SDM* volume 2 table A-6, group 15, and the `RDFSBASE/RDGSBASE` and
+/// `WRFSBASE/WRGSBASE` pages).
+///
+/// Extensions 4 to 7 (`PTWRITE`, `INCSSP`, `UMONITOR`) belong to extensions
+/// this core does not have, and stay undefined; so does every memory form
+/// with an `F3`, and every form at all with an `F2` or with a `66` and a
+/// register operand (`TPAUSE`) — measured as `#UD` on the host this was
+/// written on, which has none of those either.
+pub static GROUP15_F3_REG: [Insn; 8] = {
+    let mut t = [UNASSIGNED; 8];
+    t[0] = Insn::new(
+        Op::RDFSBASE,
+        Arg::Ey,
+        Arg::None,
+        Grp::None,
+        Class::Documented,
+    );
+    t[1] = Insn::new(
+        Op::RDGSBASE,
+        Arg::Ey,
+        Arg::None,
+        Grp::None,
+        Class::Documented,
+    );
+    t[2] = Insn::new(
+        Op::WRFSBASE,
+        Arg::None,
+        Arg::Ey,
+        Grp::None,
+        Class::Documented,
+    );
+    t[3] = Insn::new(
+        Op::WRGSBASE,
+        Arg::None,
+        Arg::Ey,
+        Grp::None,
+        Class::Documented,
+    );
+    t
+};
+
 /// Group 15 under a mandatory prefix: the one group whose prefixed forms are
-/// different instructions rather than the unprefixed ones at another operand
+/// different instructions rather than the unprefixed ones with an operand
 /// size, so [`decode_stream_as`] sends it here before [`resolve_modrm`].
 ///
-/// The SDM writes every member this core has `NP 0F AE /n` — a `66`, `F2` or
-/// `F3` "not allowed", either `#UD` or a different instruction (*Intel SDM*
-/// volume 2 table A-6, group 15) — and the different instructions are
-/// `CLWB` (`66 /6`), `CLFLUSHOPT` (`66 /7`), the FSGSBASE four (`F3 /0`-`/3`,
-/// register forms) and a handful more, none of which this core has. So with a
-/// prefix every form is undefined. Silicon agrees: on the host this was
-/// written on, an x86-64 part, `66 0F AE /0` through `/5`, every `F2` and
-/// `F3` memory form and every prefixed fence raised `#UD` (`SIGILL`) and
-/// wrote nothing. Treating the prefix as an operand-size override instead,
-/// as this decoder did, made `CLWB` execute as `XSAVEOPT` and store 512 bytes
-/// and more over the line it was meant to write back.
+/// With no prefix this is [`resolve_modrm`]'s answer; with one, it is
+/// [`GROUP15_66`] for a `66` memory form, [`GROUP15_F3_REG`] for an `F3`
+/// register form, and undefined for everything else.
 #[must_use]
 pub const fn resolve_group15(prefix: Mandatory, modrm: ModRm) -> Insn {
     let idx = (modrm.reg & 7) as usize;
     match (prefix, modrm.md == 3) {
         (Mandatory::None, true) => GROUP15_REG[idx],
         (Mandatory::None, false) => GROUP15[idx],
+        (Mandatory::P66, false) => GROUP15_66[idx],
+        (Mandatory::PF3, true) => GROUP15_F3_REG[idx],
         _ => UNASSIGNED,
     }
 }
@@ -5470,10 +5597,10 @@ pub const fn resolve_modrm(map: Gen, insn: Insn, opcode: u8, two_byte: bool, mod
     match insn.group {
         Grp::Grp9 => {
             if modrm.md == 3 {
-                // `0F C7` with a register operand is not an instruction: the
-                // whole point of a compare-and-exchange is the memory
-                // location.
-                UNASSIGNED
+                // `0F C7` with a register operand is not a compare-and-exchange
+                // — the whole point of one is the memory location — but the
+                // two random-number instructions.
+                GROUP9_REG[idx]
             } else {
                 GROUP9[idx]
             }
@@ -5488,6 +5615,9 @@ pub const fn resolve_modrm(map: Gen, insn: Insn, opcode: u8, two_byte: bool, mod
         // `LGDT` has no register form, and its register encodings are
         // `XGETBV` and `XSETBV`; see [`GROUP7_XCR`].
         Grp::Grp7 if modrm.md == 3 && idx == 2 => GROUP7_XCR[(modrm.rm & 7) as usize],
+        // Likewise `INVLPG`, whose register encodings are `SWAPGS` and
+        // `RDTSCP`; see [`GROUP7_RM7`].
+        Grp::Grp7 if modrm.md == 3 && idx == 7 => GROUP7_RM7[(modrm.rm & 7) as usize],
         // The three shift-by-immediate groups have no memory form: the shifted
         // operand is the destination and the count is the immediate, so a
         // `mod != 11` encoding names an address nothing would read.
@@ -6761,6 +6891,14 @@ where
             // unprefixed ones at another operand size; see
             // [`resolve_group15`].
             Grp::Grp15 => resolve_group15(f.mandatory, modrm),
+            // `RDRAND` and `RDSEED` are `NFx`: an `F2` or `F3` in front is
+            // `#UD` (and `F3 /7`, `RDPID`, is not here). The memory forms
+            // keep their old reading, where a repeat prefix is ignored.
+            Grp::Grp9
+                if modrm.md == 3 && matches!(f.mandatory, Mandatory::PF3 | Mandatory::PF2) =>
+            {
+                UNASSIGNED
+            }
             _ => resolve_modrm(map, insn, f.opcode, f.two_byte, modrm),
         };
         if bits.is_64() {

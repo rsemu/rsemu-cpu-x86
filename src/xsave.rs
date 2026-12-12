@@ -195,6 +195,59 @@ fn compacted_size(mask: u64) -> u32 {
     at
 }
 
+/// The `XCR0` bits an instance with `features` supports: x87 and SSE, plus
+/// every [`COMPONENTS`] row it includes — or nothing at all on a part
+/// without XSAVE.
+pub(super) fn xcr0_supported(features: Features) -> u64 {
+    if !features.xsave {
+        return 0;
+    }
+    COMPONENTS
+        .iter()
+        .filter(|c| (c.present)(features))
+        .fold(xcr0::X87 | xcr0::SSE, |m, c| m | (1 << c.bit))
+}
+
+/// `CPUID` leaf `0Dh`, sub-leaf `sub`: what the XSAVE feature set
+/// supports and how big its areas are, with `XCR0` at `enabled`. Zero on a
+/// part without it.
+///
+/// *Intel SDM* volume 2 `CPUID`, "Processor Extended State Enumeration".
+pub(super) fn cpuid_xsave(features: Features, enabled: u64, sub: u32) -> (u32, u32, u32, u32) {
+    let supported = xcr0_supported(features);
+    if supported == 0 {
+        return (0, 0, 0, 0);
+    }
+    match sub {
+        // EDX:EAX the `XCR0` bits that may be set; EBX the area size for
+        // what *is* set, which is what an operating system allocates per
+        // task; ECX the size were everything set.
+        0 => (
+            supported as u32,
+            standard_size(enabled),
+            standard_size(supported),
+            (supported >> 32) as u32,
+        ),
+        // EAX: bit 0 `XSAVEOPT`, bit 1 `XSAVEC` and the compacted form of
+        // `XRSTOR`, bit 2 `XGETBV` with `ECX = 1`. Bit 3, `XSAVES` and
+        // `IA32_XSS`, stays clear. EBX is the compacted size for
+        // `XCR0 | IA32_XSS`, and `IA32_XSS` is zero here; ECX:EDX, the
+        // supervisor components `IA32_XSS` may name, are none.
+        1 => (0b111, compacted_size(enabled), 0, 0),
+        // One sub-leaf per component: size, standard offset, and in ECX
+        // bit 0 "supervisor" (never, here) and bit 1 "64-byte aligned when
+        // compacted". Components 0 and 1 are the legacy region and their
+        // sub-leaves are reserved, which the table's absence of rows for
+        // them gives for free.
+        _ => COMPONENTS
+            .iter()
+            .find(|c| u32::from(c.bit) == sub && supported & (1 << c.bit) != 0)
+            .map_or((0, 0, 0, 0), |c| {
+                (c.size, c.offset, u32::from(c.align64) << 1, 0)
+            }),
+    }
+}
+
 /// Which of the four instructions that write an area this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
@@ -209,14 +262,7 @@ impl Exec<'_> {
     /// [`COMPONENTS`] row this instance's features include — or nothing at
     /// all on a part without XSAVE.
     pub(super) fn xcr0_supported(&self) -> u64 {
-        let features = self.cfg.features;
-        if !features.xsave {
-            return 0;
-        }
-        COMPONENTS
-            .iter()
-            .filter(|c| (c.present)(features))
-            .fold(xcr0::X87 | xcr0::SSE, |m, c| m | (1 << c.bit))
+        xcr0_supported(self.cfg.features)
     }
 
     /// `XINUSE`, restricted to `XCR0`. See the module documentation for why
@@ -236,46 +282,6 @@ impl Exec<'_> {
             }
         }
         used & state.sys.xcr0
-    }
-
-    /// `CPUID` leaf `0Dh`, sub-leaf `sub`: what the XSAVE feature set
-    /// supports and how big its areas are. Zero on a part without it.
-    ///
-    /// *Intel SDM* volume 2 `CPUID`, "Processor Extended State Enumeration".
-    pub(super) fn cpuid_xsave(&self, sub: u32) -> (u32, u32, u32, u32) {
-        let supported = self.xcr0_supported();
-        if supported == 0 {
-            return (0, 0, 0, 0);
-        }
-        let enabled = self.state.sys.xcr0;
-        match sub {
-            // EDX:EAX the `XCR0` bits that may be set; EBX the area size for
-            // what *is* set, which is what an operating system allocates per
-            // task; ECX the size were everything set.
-            0 => (
-                supported as u32,
-                standard_size(enabled),
-                standard_size(supported),
-                (supported >> 32) as u32,
-            ),
-            // EAX: bit 0 `XSAVEOPT`, bit 1 `XSAVEC` and the compacted form of
-            // `XRSTOR`, bit 2 `XGETBV` with `ECX = 1`. Bit 3, `XSAVES` and
-            // `IA32_XSS`, stays clear. EBX is the compacted size for
-            // `XCR0 | IA32_XSS`, and `IA32_XSS` is zero here; ECX:EDX, the
-            // supervisor components `IA32_XSS` may name, are none.
-            1 => (0b111, compacted_size(enabled), 0, 0),
-            // One sub-leaf per component: size, standard offset, and in ECX
-            // bit 0 "supervisor" (never, here) and bit 1 "64-byte aligned when
-            // compacted". Components 0 and 1 are the legacy region and their
-            // sub-leaves are reserved, which the table's absence of rows for
-            // them gives for free.
-            _ => COMPONENTS
-                .iter()
-                .find(|c| u32::from(c.bit) == sub && supported & (1 << c.bit) != 0)
-                .map_or((0, 0, 0, 0), |c| {
-                    (c.size, c.offset, u32::from(c.align64) << 1, 0)
-                }),
-        }
     }
 
     /// The gate every instruction here passes first: the feature present

@@ -653,6 +653,11 @@ pub mod cr4 {
     /// `CPUID` and would otherwise be told it has enabled something that does
     /// not exist.
     pub const OSXSAVE: u64 = 1 << 18;
+    /// `RDFSBASE`, `RDGSBASE`, `WRFSBASE` and `WRGSBASE` are enabled: without
+    /// it they raise `#UD` even on a part that has them. Settable only on a
+    /// part with [`Features::fsgsbase`](crate::cpu::x86::Features::fsgsbase),
+    /// for `OSXSAVE`'s reason.
+    pub const FSGSBASE: u64 = 1 << 16;
 }
 
 /// The bits of `XCR0`, the extended control register that says which state
@@ -793,6 +798,11 @@ pub mod msr {
     pub const SFMASK: u32 = 0xc000_0084;
     /// `IA32_FS_BASE`.
     pub const FS_BASE: u32 = 0xc000_0100;
+    /// `IA32_TSC_AUX`: the doubleword `RDTSCP` returns in `ECX` beside the
+    /// counter — an operating system keeps its processor number here. Its
+    /// upper half is reserved. Exists on a part with
+    /// [`Features::rdtscp`](crate::cpu::x86::Features::rdtscp).
+    pub const TSC_AUX: u32 = 0xc000_0103;
     /// `IA32_GS_BASE`.
     pub const GS_BASE: u32 = 0xc000_0101;
     /// `IA32_KERNEL_GS_BASE`.
@@ -1107,6 +1117,9 @@ pub struct Sys {
     /// The test registers. On a 386 only `TR6` and `TR7` exist, and they poke
     /// at the translation-lookaside buffer directly.
     pub test: [u32; 8],
+    /// `IA32_TSC_AUX`, which `RDTSCP` reads into `ECX`. Only the low
+    /// doubleword is writable.
+    pub tsc_aux: u64,
 }
 
 impl Sys {
@@ -1164,6 +1177,7 @@ impl Sys {
             mtrr_def_type: 0,
             dr: [0, 0, 0, 0, 0, 0, 0xffff_0ff0, 0x0000_0400],
             test: [0; 8],
+            tsc_aux: 0,
         }
     }
 
@@ -3518,12 +3532,16 @@ impl Exec<'_> {
                     | cr4::PCE
                     | cr4::OSFXSR
                     | cr4::OSXMMEXCPT
-                    | cr4::OSXSAVE;
+                    | cr4::OSXSAVE
+                    | cr4::FSGSBASE;
                 // Unlike the bits above, `OSXSAVE` on a part without the XSAVE
                 // feature set is refused rather than dropped: it is a reserved
                 // bit there, and a reserved `CR4` bit is `#GP(0)` (*Intel SDM*
                 // volume 3 §2.5).
                 if value & cr4::OSXSAVE != 0 && !self.cfg.features.xsave {
+                    return Err(Fault::gp(0));
+                }
+                if value & cr4::FSGSBASE != 0 && !self.cfg.features.fsgsbase {
                     return Err(Fault::gp(0));
                 }
                 if value & !valid != 0 {
@@ -3627,6 +3645,27 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// `RDTSCP`: [`rdtsc`](Exec::rdtsc), and `IA32_TSC_AUX` into `ECX`.
+    ///
+    /// The same counter and the same `CR4.TSD` rule. The ordering it adds —
+    /// waiting for every earlier instruction to finish before it reads — is
+    /// what an interpreter does anyway. All three writes are doublewords, so
+    /// each zero-extends in 64-bit mode (*Intel SDM* volume 2, `RDTSCP`).
+    ///
+    /// # Errors
+    ///
+    /// `#UD` on a part without [`Features::rdtscp`](crate::cpu::x86::Features::rdtscp),
+    /// and `#GP(0)` outside ring 0 while `CR4.TSD` is set.
+    pub(super) fn rdtscp(&mut self) -> Ex<()> {
+        if !self.cfg.features.rdtscp {
+            return Err(Fault::bare(VEC_UD));
+        }
+        self.rdtsc()?;
+        let aux = self.state.sys.tsc_aux as u32;
+        self.state.regs.set_dword(1, aux);
+        Ok(())
+    }
+
     fn msr_read(&mut self, index: u32) -> Ex<u64> {
         // The two registers whose state is not in `Sys`, first: the counter,
         // and the one that lives in this core's own interrupt controller.
@@ -3658,6 +3697,7 @@ impl Exec<'_> {
             msr::CSTAR if self.cfg.features.syscall => sys.cstar,
             msr::SFMASK if self.cfg.features.syscall => sys.sfmask,
             msr::FS_BASE if self.cfg.features.long => sys.fs_base,
+            msr::TSC_AUX if self.cfg.features.rdtscp => sys.tsc_aux,
             msr::GS_BASE if self.cfg.features.long => sys.gs_base,
             msr::KERNEL_GS_BASE if self.cfg.features.long => sys.kernel_gs_base,
             _ => return Err(Fault::gp(0)),
@@ -3775,6 +3815,14 @@ impl Exec<'_> {
             }
             msr::SFMASK if self.cfg.features.syscall => {
                 self.state.sys.sfmask = value;
+                Ok(())
+            }
+            // Bits 63:32 are reserved (*Intel SDM* volume 4 Table 2-2).
+            msr::TSC_AUX if self.cfg.features.rdtscp => {
+                if value >> 32 != 0 {
+                    return Err(Fault::gp(0));
+                }
+                self.state.sys.tsc_aux = value;
                 Ok(())
             }
             // Writing a segment base MSR writes the *hidden* base of the
@@ -3949,6 +3997,58 @@ impl Exec<'_> {
         let sys = &mut self.state.sys;
         ::core::mem::swap(&mut sys.gs_base, &mut sys.kernel_gs_base);
         sys.seg_mut(seg::GS).base = sys.gs_base;
+        Ok(())
+    }
+
+    /// `RDFSBASE`, `RDGSBASE`, `WRFSBASE` and `WRGSBASE`: move a segment base
+    /// to or from a general register, at four bytes or with `REX.W` eight.
+    ///
+    /// The `IA32_FS_BASE`/`IA32_GS_BASE` model-specific registers without
+    /// `WRMSR`'s privilege — which is the point: a thread library switches
+    /// its thread pointer without a system call. A write moves the hidden
+    /// base of the register as well, as the MSR write does; a 32-bit write
+    /// zero-extends, and a 64-bit one must be canonical (*Intel SDM* volume 2,
+    /// `RDFSBASE/RDGSBASE` and `WRFSBASE/WRGSBASE`).
+    ///
+    /// # Errors
+    ///
+    /// `#UD` on a part without [`Features::fsgsbase`](crate::cpu::x86::Features::fsgsbase),
+    /// outside 64-bit mode, or with `CR4.FSGSBASE` clear; `#GP(0)` for a
+    /// non-canonical base.
+    pub(super) fn segment_base(&mut self, f: &Fields, op: Op) -> Ex<()> {
+        if !self.cfg.features.fsgsbase
+            || !self.sixty_four()
+            || self.state.sys.cr4 & cr4::FSGSBASE == 0
+        {
+            return Err(Fault::bare(VEC_UD));
+        }
+        let width = if f.rex_w() { 8 } else { 4 };
+        match op {
+            Op::RDFSBASE | Op::RDGSBASE => {
+                let base = if op == Op::RDFSBASE {
+                    self.state.sys.fs_base
+                } else {
+                    self.state.sys.gs_base
+                };
+                self.write_arg(f, f.insn.dst, width, base)?;
+            }
+            _ => {
+                let value = self.read_arg(f, f.insn.src, width)?;
+                if !canonical(value) {
+                    return Err(Fault::gp(0));
+                }
+                let (index, sys) = (
+                    if op == Op::WRFSBASE { seg::FS } else { seg::GS },
+                    &mut self.state.sys,
+                );
+                if index == seg::FS {
+                    sys.fs_base = value;
+                } else {
+                    sys.gs_base = value;
+                }
+                sys.seg_mut(index).base = value;
+            }
+        }
         Ok(())
     }
 

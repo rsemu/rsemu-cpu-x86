@@ -95,6 +95,7 @@ use alloc::vec::Vec;
 
 use crate::core::error::BusError;
 use crate::core::exec::{Access as ExitAccess, Exit, ExitReason};
+use crate::core::rand::Stream;
 use crate::core::sched::{Stops, TickCursor};
 use crate::core::space::{
     AccessCache, AccessPurpose, AddressSpace, DirectSpan, MemAttrs, Perms, ReadCache,
@@ -438,6 +439,20 @@ pub(super) struct State {
     /// Not architectural and not in the snapshot: it belongs to the host's
     /// breakpoints, which are configuration rather than state.
     pub break_resume: Option<u64>,
+    /// The generator `RDRAND` and `RDSEED` draw from: a seeded SplitMix64
+    /// (`core::rand::Stream`).
+    ///
+    /// Its *seed* is configuration — the `seed` property mixed with the
+    /// instance path, or `X86::set_random_seed` — and is not in the snapshot;
+    /// how far the guest has drawn is, as [`rng_draws`](State::rng_draws), so
+    /// a restored machine hands out the numbers that come next rather than the
+    /// ones it already handed out.
+    pub rng: Stream,
+    /// How many 64-bit draws [`rng`](State::rng) has made since its seed. The
+    /// snapshot carries this rather than the generator's raw position so that
+    /// a chunk from before the generator existed — zero draws — restores to
+    /// the start of whatever stream the restoring core is seeded with.
+    pub rng_draws: u64,
 }
 
 /// The physical page the instruction stream was last fetched from, resolved
@@ -969,7 +984,22 @@ impl State {
             last_fault: 0,
             debt: 0,
             break_resume: None,
+            rng: Stream::new(0),
+            rng_draws: 0,
         }
+    }
+
+    /// The next sixty-four bits of the `RDRAND`/`RDSEED` stream.
+    pub(super) fn random(&mut self) -> u64 {
+        self.rng_draws = self.rng_draws.wrapping_add(1);
+        self.rng.next_u64()
+    }
+
+    /// Put the `RDRAND`/`RDSEED` stream `draws` draws past `seed`.
+    pub(super) fn seed_random(&mut self, seed: u64, draws: u64) {
+        self.rng = Stream::new(seed);
+        self.rng.skip(draws);
+        self.rng_draws = draws;
     }
 }
 
@@ -3614,7 +3644,13 @@ impl<'a> Exec<'a> {
             }
             Op::RDMSR => self.rdmsr()?,
             Op::RDTSC => self.rdtsc()?,
+            Op::RDTSCP => self.rdtscp()?,
             Op::WRMSR => self.wrmsr()?,
+            Op::CLFLUSH | Op::CLFLUSHOPT | Op::CLWB => self.cache_line(insn.op)?,
+            Op::RDFSBASE | Op::RDGSBASE | Op::WRFSBASE | Op::WRGSBASE => {
+                self.segment_base(f, insn.op)?;
+            }
+            Op::RDRAND | Op::RDSEED => self.random_number(f, insn.op)?,
             // With the host taking system calls, `SYSCALL` is the host's
             // entry point rather than the kernel's: none of `LSTAR`, `STAR`,
             // `RCX`, `R11`, `RFLAGS`, `CS` or `SS` is touched — and nor is the
@@ -5346,6 +5382,73 @@ impl<'a> Exec<'a> {
     }
 
     // -----------------------------------------------------------------
+    // The cache-line instructions, and the random-number generator
+    // -----------------------------------------------------------------
+
+    /// `CLFLUSH`, `CLFLUSHOPT` and `CLWB`.
+    ///
+    /// This core has no cache, so there is no line to flush or write back,
+    /// and every one of them is the same thing: the **fault check** the
+    /// instruction makes on its operand and nothing else. The SDM has
+    /// `CLFLUSH` take the faults a byte *load* of the operand would — a
+    /// segment limit, a not-present or non-canonical page — and the other two
+    /// share its exception list (*Intel SDM* volume 2, `CLFLUSH`,
+    /// `CLFLUSHOPT`, `CLWB`). So the operand is checked and translated as for
+    /// a read, and no read is made: a flush of a device register must not pop
+    /// its FIFO. An access the address space itself would refuse is not
+    /// probed, for the same reason.
+    ///
+    /// Their orderings differ — `CLFLUSHOPT` and `CLWB` are ordered only by
+    /// fences — and are not observable on one interpreter thread.
+    fn cache_line(&mut self, op: Op) -> Ex<()> {
+        let features = self.cfg.features;
+        let present = match op {
+            Op::CLFLUSH => features.clflush,
+            Op::CLFLUSHOPT => features.clflushopt,
+            _ => features.clwb,
+        };
+        if !present || self.legacy() {
+            return Err(Fault::bare(VEC_UD));
+        }
+        let (sr, offset) = self.ea();
+        let lin = self.seg_linear(sr, offset, 1, false)?;
+        if self.state.sys.paging() {
+            let user = self.cpl() == 3;
+            self.translate(lin, false, user)?;
+        }
+        Ok(())
+    }
+
+    /// `RDRAND` and `RDSEED`: the next number of this core's generator into
+    /// a register at the operand size, with `CF` set to say it is valid and
+    /// `OF`, `SF`, `ZF`, `AF` and `PF` cleared (*Intel SDM* volume 2,
+    /// `RDRAND`, `RDSEED`).
+    ///
+    /// The generator is deterministic and its position is in the snapshot —
+    /// see [`Features::rdrand`](super::Features::rdrand) for why — so it never
+    /// runs dry and `CF` is always set. A 16- or 32-bit draw takes the low
+    /// bits of a 64-bit one, so the stream advances one step per instruction
+    /// whatever its width.
+    fn random_number(&mut self, f: &Fields, op: Op) -> Ex<()> {
+        let present = if op == Op::RDRAND {
+            self.cfg.features.rdrand
+        } else {
+            self.cfg.features.rdseed
+        };
+        if !present {
+            return Err(Fault::bare(VEC_UD));
+        }
+        let value = self.state.random();
+        self.write_arg(f, f.insn.dst, f.opsize, value & Self::mask(f.opsize))?;
+        self.set_flag(
+            flags::OF | flags::SF | flags::ZF | flags::AF | flags::PF,
+            false,
+        );
+        self.set_flag(flags::CF, true);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
     // CPUID
     // -----------------------------------------------------------------
 
@@ -5382,10 +5485,38 @@ impl<'a> Exec<'a> {
     /// *Intel SDM* volume 2, `CPUID`; the extended leaves and the `LM` bit are
     /// from the *AMD64 Architecture Programmer's Manual* volume 3, `CPUID`.
     fn cpuid(&mut self) -> Ex<()> {
-        let features = self.cfg.features;
-        if !features.extras_486 {
+        if !self.cfg.features.extras_486 {
             return Err(Fault::bare(VEC_UD));
         }
+        let leaf = self.state.regs.rax as u32;
+        let subleaf = self.state.regs.rcx as u32;
+        let apic = self.lines.has_local_controller();
+        let [a, b, c, d] = cpuid_leaf(self.cfg, self.state, apic, leaf, subleaf);
+        // Each is a 32-bit write, so each zero-extends.
+        let regs = &mut self.state.regs;
+        regs.set_dword(0, a);
+        regs.set_dword(3, b);
+        regs.set_dword(1, c);
+        regs.set_dword(2, d);
+        Ok(())
+    }
+}
+
+/// What `CPUID` answers for `leaf` and `subleaf` on a core configured as
+/// `cfg` and standing in `state`, as `[EAX, EBX, ECX, EDX]` — the body of
+/// [`Exec::cpuid`], and of `X86::cpuid` for a host that wants the same words
+/// without executing the instruction. `apic` is whether a local interrupt
+/// controller is wired to the core. See [`Exec::cpuid`] for what is and is
+/// not reported, and why.
+pub(super) fn cpuid_leaf(
+    cfg: &Config,
+    state: &State,
+    apic: bool,
+    leaf: u32,
+    subleaf: u32,
+) -> [u32; 4] {
+    {
+        let features = cfg.features;
         // Leaf 1's feature doubleword, one bit at a time from the lattice.
         let mut edx1: u32 = 0;
         if features.msr {
@@ -5402,7 +5533,7 @@ impl<'a> Exec<'a> {
         // looking for `IA32_APIC_BASE`, and on a machine with no controller
         // that register raises `#GP`; the two answers agree because they are
         // the same fact.
-        if self.lines.has_local_controller() {
+        if apic {
             edx1 |= 1 << 9;
         }
         if features.pse {
@@ -5469,6 +5600,14 @@ impl<'a> Exec<'a> {
         if features.mtrr {
             edx1 |= 1 << 12; // MTRR: the memory-type range registers
         }
+        let mut ebx1: u32 = 0;
+        if features.clflush {
+            edx1 |= 1 << 19; // CLFSH: CLFLUSH
+            ebx1 |= 8 << 8; // the CLFLUSH line size: 8 quadwords, 64 bytes
+        }
+        if features.rdrand {
+            ecx1 |= 1 << 30; // RDRAND
+        }
 
         // `OSXSAVE` is not a property of the part but a live echo of
         // `CR4.OSXSAVE`, which is how software that cannot read `CR4` —
@@ -5476,13 +5615,13 @@ impl<'a> Exec<'a> {
         // turned the XSAVE feature set on (*Intel SDM* volume 1 §13.2).
         if features.xsave {
             ecx1 |= 1 << 26; // XSAVE: XSAVE/XRSTOR, XSETBV/XGETBV and XCR0
-            if self.state.sys.cr4 & super::prot::cr4::OSXSAVE != 0 {
+            if state.sys.cr4 & super::prot::cr4::OSXSAVE != 0 {
                 ecx1 |= 1 << 27; // OSXSAVE
             }
         }
 
-        let xd_enabled = self.state.sys.misc_enable & super::prot::misc_enable::XD_DISABLE == 0;
-        let signature = self.cfg.variant.reset_signature();
+        let xd_enabled = state.sys.misc_enable & super::prot::misc_enable::XD_DISABLE == 0;
+        let signature = cfg.variant.reset_signature();
         // Leaf `0Dh` is where the XSAVE feature set describes itself, and a
         // leaf above the maximum is not one software may read — so a part with
         // XSAVE reports thirteen, and every leaf between 2 and `0Ch` answers
@@ -5490,8 +5629,6 @@ impl<'a> Exec<'a> {
         //
         // Without XSAVE the maximum is the highest leaf that has something to
         // say: 7 when any structured extended feature is present, 1 otherwise.
-        let leaf = self.state.regs.rax as u32;
-        let subleaf = self.state.regs.rcx as u32;
         let leaf7 = structured_extended(features);
         let max_basic: u32 = if features.xsave {
             0xd
@@ -5500,15 +5637,8 @@ impl<'a> Exec<'a> {
         } else {
             1
         };
-        let xsave_leaf = self.cpuid_xsave(subleaf);
-        let regs = &mut self.state.regs;
-        let mut set = |a: u32, b: u32, c: u32, d: u32| {
-            // Each half is a 32-bit write, so each zero-extends.
-            regs.set_dword(0, a);
-            regs.set_dword(3, b);
-            regs.set_dword(1, c);
-            regs.set_dword(2, d);
-        };
+        let xsave_leaf = super::xsave::cpuid_xsave(features, state.sys.xcr0, subleaf);
+        let set = |a: u32, b: u32, c: u32, d: u32| [a, b, c, d];
         match leaf {
             0 => set(
                 max_basic,
@@ -5518,7 +5648,10 @@ impl<'a> Exec<'a> {
                 u32::from_le_bytes(*b"ntel"),
                 u32::from_le_bytes(*b"ineI"),
             ),
-            1 => set(signature, 0, ecx1, edx1),
+            // `EBX[15:8]` is the `CLFLUSH` line size in quadwords, valid when
+            // `CLFSH` is reported: eight, a 64-byte line — the size every
+            // x86-64 part reports, and what a guest strides its flushes by.
+            1 => set(signature, ebx1, ecx1, edx1),
             // Leaf 2, the cache and TLB descriptors: `AL` is architecturally
             // 01h ("execute once") and every other byte is the null
             // descriptor, which is a well-formed answer meaning "nothing to
@@ -5531,14 +5664,14 @@ impl<'a> Exec<'a> {
             7 if leaf <= max_basic => {
                 if subleaf == 0 {
                     let (b, c, d) = leaf7;
-                    set(0, b, c, d);
+                    set(0, b, c, d)
                 } else {
-                    set(0, 0, 0, 0);
+                    set(0, 0, 0, 0)
                 }
             }
             0xd if leaf <= max_basic => {
                 let (a, b, c, d) = xsave_leaf;
-                set(a, b, c, d);
+                set(a, b, c, d)
             }
             // The extended leaves. Their existence is announced by leaf
             // `8000_0000` returning a value above itself, which is how a guest
@@ -5558,12 +5691,15 @@ impl<'a> Exec<'a> {
                 if features.syscall {
                     edx |= 1 << 11; // SYSCALL/SYSRET
                 }
+                if features.rdtscp {
+                    edx |= 1 << 27; // RDTSCP and IA32_TSC_AUX
+                }
                 // `LAHF-SAHF`, ECX[0]: the two flag moves in 64-bit mode.
                 let mut ecx = u32::from(features.lahf_lm);
                 if features.lzcnt {
                     ecx |= 1 << 5; // ABM: LZCNT (Intel's name for it is LZCNT)
                 }
-                set(signature, 0, ecx, edx);
+                set(signature, 0, ecx, edx)
             }
             0x8000_0007 if features.long => {
                 // `TscInvariant`, EDX[8], and nothing else in this leaf: the
@@ -5587,14 +5723,14 @@ impl<'a> Exec<'a> {
                 // that did exactly that — its clocksource watchdog measuring
                 // an idle-heavy second against the HPET — is what the halted
                 // counter used to cost (`docs/techniques/execution-budgets.md`).
-                set(0, 0, 0, 1 << 8);
+                set(0, 0, 0, 1 << 8)
             }
             0x8000_0008 if features.long => {
                 // Physical and linear address widths: 40 and 48. The linear
                 // width is the one that matters, because it is what makes an
                 // address canonical, and a guest that trusted a different
                 // number would build page tables this core would reject.
-                set(0x0000_3028, 0, 0, 0);
+                set(0x0000_3028, 0, 0, 0)
             }
             // An unimplemented leaf returns zero rather than the highest one,
             // which is what a guest probing for a feature has to be able to
@@ -5612,7 +5748,6 @@ impl<'a> Exec<'a> {
             // reserved or describe absent features.
             _ => set(0, 0, 0, 0),
         }
-        Ok(())
     }
 }
 
@@ -5639,6 +5774,18 @@ pub(super) fn structured_extended(features: super::Features) -> (u32, u32, u32) 
     }
     if features.avx2 {
         ebx |= 1 << 5; // AVX2
+    }
+    if features.fsgsbase {
+        ebx |= 1 << 0; // FSGSBASE: RDFSBASE and its three siblings
+    }
+    if features.rdseed {
+        ebx |= 1 << 18; // RDSEED
+    }
+    if features.clflushopt {
+        ebx |= 1 << 23; // CLFLUSHOPT
+    }
+    if features.clwb {
+        ebx |= 1 << 24; // CLWB
     }
     (ebx, ecx, edx)
 }

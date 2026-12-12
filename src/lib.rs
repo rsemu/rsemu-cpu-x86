@@ -133,6 +133,7 @@
 //! **The model-specific registers** ([`prot::msr`]): `RDMSR` and `WRMSR`
 //! reaching `IA32_EFER`, the four `SYSCALL` registers, the three segment-base
 //! registers, the time-stamp counter that `RDTSC` also reads,
+//! `IA32_TSC_AUX` that `RDTSCP` reads beside it,
 //! `IA32_MISC_ENABLE`, the twenty memory-type range registers
 //! ([`prot::mtrr`]), and
 //! `IA32_APIC_BASE` — which is the one whose *state* is not in the processor at
@@ -835,6 +836,59 @@ pub struct Features {
     /// single precision. `CPUID.01H:ECX[29]`. Requires
     /// [`avx`](Features::avx).
     pub f16c: bool,
+    /// `CLFLUSH` (`NP 0F AE /7`), and `CPUID.01H:EDX[19]` with the flush
+    /// line size, eight quadwords, in `CPUID.01H:EBX[15:8]`.
+    ///
+    /// A cache this core does not have is a cache with nothing to flush, so
+    /// the instruction is the ordering point and the **fault check** it is
+    /// architecturally — the operand's segment and page are checked as for a
+    /// byte load — and writes nothing (*Intel SDM* volume 2, `CLFLUSH`).
+    /// Every x86-64 part has it (it arrived with SSE2), so the
+    /// [`X86_64`](Features::X86_64) preset carries it. Requires
+    /// [`extras_486`](Features::extras_486), for `CPUID` to say so.
+    pub clflush: bool,
+    /// `CLFLUSHOPT` (`66 0F AE /7`), and `CPUID.(EAX=07H,ECX=0):EBX[23]`.
+    /// The same no-operation with the same fault check as
+    /// [`clflush`](Features::clflush); its weaker ordering is not observable
+    /// on a core with no cache. Requires [`clflush`](Features::clflush).
+    pub clflushopt: bool,
+    /// `CLWB` (`66 0F AE /6`), and `CPUID.(EAX=07H,ECX=0):EBX[24]`. Likewise,
+    /// and likewise requires [`clflush`](Features::clflush).
+    ///
+    /// Without it the encoding is `#UD` — **not** `XSAVEOPT`, which shares
+    /// its extension and differs only by the `66` (`isa::GROUP15_66`).
+    pub clwb: bool,
+    /// The FSGSBASE instructions — `RDFSBASE`, `RDGSBASE`, `WRFSBASE` and
+    /// `WRGSBASE` (`F3 0F AE /0`-`/3`) — and `CPUID.(EAX=07H,ECX=0):EBX[0]`.
+    ///
+    /// 64-bit mode only, and `#UD` there too until the operating system sets
+    /// `CR4.FSGSBASE`, which is writable only on a part with this (*Intel
+    /// SDM* volume 2, `RDFSBASE/RDGSBASE`; volume 3 §2.5). Requires
+    /// [`long`](Features::long).
+    pub fsgsbase: bool,
+    /// `RDTSCP` (`0F 01 F9`) and the `IA32_TSC_AUX` register it reads, and
+    /// `CPUID.80000001H:EDX[27]`. Requires [`long`](Features::long) — the
+    /// bit is in an extended leaf this core answers only for a long-mode
+    /// part — and [`msr`](Features::msr), where the counter and
+    /// `IA32_TSC_AUX` live.
+    pub rdtscp: bool,
+    /// `RDRAND` (`0F C7 /6`, register form), and `CPUID.01H:ECX[30]`.
+    ///
+    /// The numbers come from a **deterministic** generator: a seeded
+    /// SplitMix64 (`core::rand`) whose position is part of the snapshot, so
+    /// that two runs of one machine draw the same values and a restored one
+    /// carries on where it was (CLAUDE.md, "Determinism"). Its seed is the
+    /// `seed` property mixed with the instance path, or
+    /// [`X86::set_random_seed`] for a host that builds its own core. Every
+    /// draw succeeds (`CF = 1`). Requires
+    /// [`extras_486`](Features::extras_486).
+    pub rdrand: bool,
+    /// `RDSEED` (`0F C7 /7`, register form), and
+    /// `CPUID.(EAX=07H,ECX=0):EBX[18]`. The same generator as
+    /// [`rdrand`](Features::rdrand), for the same reason: nothing an emulator
+    /// built to do the same thing twice hands out is entropy, whichever
+    /// instruction asked. Requires [`extras_486`](Features::extras_486).
+    pub rdseed: bool,
 }
 
 impl Features {
@@ -873,6 +927,13 @@ impl Features {
         avx2: false,
         fma: false,
         f16c: false,
+        clflush: false,
+        clflushopt: false,
+        clwb: false,
+        fsgsbase: false,
+        rdtscp: false,
+        rdrand: false,
+        rdseed: false,
     };
 
     /// What an 80486DX has: the 486 additions and an on-die x87 unit.
@@ -936,6 +997,14 @@ impl Features {
         avx2: false,
         fma: false,
         f16c: false,
+        // `CLFLUSH` came with SSE2, which every x86-64 part has.
+        clflush: true,
+        clflushopt: false,
+        clwb: false,
+        fsgsbase: false,
+        rdtscp: false,
+        rdrand: false,
+        rdseed: false,
     };
 
     /// The x86-64-v2 micro-architecture level: the baseline plus
@@ -967,7 +1036,17 @@ impl Features {
     /// The same *System V AMD64 ABI* table as v2 — a Haswell-class part, and
     /// what a `-march=x86-64-v3` binary assumes. A machine description
     /// selects it with `level = "v3"`.
+    ///
+    /// Beyond the ABI's list it also has what that part has and the level
+    /// does not name: `RDTSCP`, `RDRAND` and the FSGSBASE instructions, each
+    /// on every Haswell and every later v3 part from either vendor. `RDSEED`,
+    /// `CLFLUSHOPT` and `CLWB` arrived later (Broadwell, then the Skylake
+    /// generation), so a v3 part may lack them and they stay off; a machine
+    /// description turns them on by name.
     pub const X86_64_V3: Features = Features {
+        rdtscp: true,
+        rdrand: true,
+        fsgsbase: true,
         xsave: true,
         avx: true,
         avx2: true,
@@ -1066,6 +1145,23 @@ impl Features {
             // Their bits are in `CPUID` leaf 7; see `Features::bmi1` for why
             // that is the whole of it.
             return missing("extras_486", "bmi1 or bmi2");
+        }
+        if (self.clflush || self.rdrand || self.rdseed) && !self.extras_486 {
+            // Each is announced by `CPUID`, and a part without it could not
+            // say so.
+            return missing("extras_486", "clflush, rdrand or rdseed");
+        }
+        if (self.clflushopt || self.clwb) && !self.clflush {
+            return missing("clflush", "clflushopt or clwb");
+        }
+        if self.fsgsbase && !self.long {
+            // The instructions exist only in 64-bit mode.
+            return missing("long", "fsgsbase");
+        }
+        if self.rdtscp && !(self.long && self.msr) {
+            // `CPUID.80000001H` is answered only for a long-mode part, and
+            // the counter and `IA32_TSC_AUX` are model-specific registers.
+            return missing("long and msr", "rdtscp");
         }
         for (on, name) in [(self.avx2, "avx2"), (self.fma, "fma"), (self.f16c, "f16c")] {
             if on && !self.avx {
@@ -2911,6 +3007,9 @@ pub struct X86 {
     /// die on the way out of [`Device::sink`] and the wire would silently
     /// deliver to nothing.
     pins: sync::Mutex<Vec<(String, Arc<InputPin>)>>,
+    /// The `seed` property, before realize mixes the instance path into it
+    /// for the `RDRAND`/`RDSEED` stream ([`Features::rdrand`]).
+    seed: u64,
 }
 
 impl X86 {
@@ -2941,6 +3040,7 @@ impl X86 {
                 },
             ),
             pins: sync::Mutex::new(Vec::new()),
+            seed: 0,
         }
     }
 
@@ -3002,6 +3102,7 @@ impl X86 {
         // *second* address space is named by an ordinary string property and
         // looked up with `BindCtx::space_named`.
         let iospace = r.optional_str("iospace")?.unwrap_or("").to_string();
+        let seed = r.or("seed", 0u64)?;
         // The lattice's per-instance half (`ROADMAP.md` §6.1.1): the variant
         // name expands to a preset, and a machine description may switch an
         // extension off to model a part that lacked it. Switching one *on*
@@ -3028,10 +3129,46 @@ impl X86 {
             };
         }
         for name in [
-            "cpuid", "cr4", "msr", "mtrr", "pae", "long", "nx", "syscall", "cmov", "pse", "pge",
-            "fpu", "cx8", "fxsr", "sse", "sse2", "mmx", "sse3", "ssse3", "sse41", "sse42",
-            "popcnt", "cx16", "lahf_lm", "xsave", "lzcnt", "movbe", "avx", "bmi1", "bmi2", "avx2",
-            "fma", "f16c",
+            "cpuid",
+            "cr4",
+            "msr",
+            "mtrr",
+            "pae",
+            "long",
+            "nx",
+            "syscall",
+            "cmov",
+            "pse",
+            "pge",
+            "fpu",
+            "cx8",
+            "fxsr",
+            "sse",
+            "sse2",
+            "mmx",
+            "sse3",
+            "ssse3",
+            "sse41",
+            "sse42",
+            "popcnt",
+            "cx16",
+            "lahf_lm",
+            "xsave",
+            "lzcnt",
+            "movbe",
+            "avx",
+            "bmi1",
+            "bmi2",
+            "avx2",
+            "fma",
+            "f16c",
+            "clflush",
+            "clflushopt",
+            "clwb",
+            "fsgsbase",
+            "rdtscp",
+            "rdrand",
+            "rdseed",
         ] {
             let Some(on) = r.optional::<bool>(name)? else {
                 continue;
@@ -3069,6 +3206,13 @@ impl X86 {
                 "lzcnt" => features.lzcnt = on,
                 "bmi1" => features.bmi1 = on,
                 "bmi2" => features.bmi2 = on,
+                "clflush" => features.clflush = on,
+                "clflushopt" => features.clflushopt = on,
+                "clwb" => features.clwb = on,
+                "fsgsbase" => features.fsgsbase = on,
+                "rdtscp" => features.rdtscp = on,
+                "rdrand" => features.rdrand = on,
+                "rdseed" => features.rdseed = on,
                 _ => features.movbe = on,
             }
         }
@@ -3081,6 +3225,7 @@ impl X86 {
         });
         cpu.iospace = iospace;
         cpu.engine = engine;
+        cpu.seed = seed;
         Ok(cpu)
     }
 
@@ -4146,6 +4291,18 @@ impl X86 {
         self.session.lock().host.vectors = vectors;
     }
 
+    /// Seed the generator `RDRAND` and `RDSEED` draw from, and start it over.
+    ///
+    /// A core built from a machine description is seeded at realize from its
+    /// `seed` property mixed with its instance path (`core::rand::derive_seed`),
+    /// so two cores on one board draw different streams; one built with
+    /// [`X86::new`] starts from zero. A host that builds its own core and
+    /// wants a different stream says so here. The seed is configuration and
+    /// is not in a snapshot; how far the stream has got is.
+    pub fn set_random_seed(&self, seed: u64) {
+        self.session.lock().state.seed_random(seed, 0);
+    }
+
     /// Arm an execution breakpoint on one **linear** address (issue #36).
     ///
     /// An instruction that *starts* there stops the core before it executes,
@@ -4378,7 +4535,9 @@ pub static CLASS: DeviceClass = DeviceClass {
     // 9: `XCR0`, appended. Guest-visible through `XGETBV` and through the
     //    size `CPUID` leaf `0Dh` reports.
     // 10: bits 255:128 of the sixteen `YMM` registers, appended.
-    version: 10,
+    // 11: `IA32_TSC_AUX` and how far the `RDRAND` stream has drawn,
+    //     appended.
+    version: 11,
     summary: "Intel x86 CPU core: 8086/8088 real mode, 80386/80486 protected mode, or x86-64",
     properties: &[
         PropertySpec {
@@ -4522,6 +4681,56 @@ pub static CLASS: DeviceClass = DeviceClass {
             kind: ValueKind::Bool,
             required: false,
             summary: "override the preset: F16C — half-precision conversions (needs avx)",
+        },
+        PropertySpec {
+            name: "clflush",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "override the preset: CLFLUSH and CPUID's CLFSH bit and line size",
+        },
+        PropertySpec {
+            name: "clflushopt",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "override the preset: CLFLUSHOPT (needs clflush)",
+        },
+        PropertySpec {
+            name: "clwb",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "override the preset: CLWB (needs clflush)",
+        },
+        PropertySpec {
+            name: "fsgsbase",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "override the preset: RDFSBASE, RDGSBASE, WRFSBASE, WRGSBASE and \
+                      CR4.FSGSBASE (needs long)",
+        },
+        PropertySpec {
+            name: "rdtscp",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "override the preset: RDTSCP and IA32_TSC_AUX (needs long and msr)",
+        },
+        PropertySpec {
+            name: "rdrand",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "override the preset: RDRAND, from a seeded deterministic generator",
+        },
+        PropertySpec {
+            name: "rdseed",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "override the preset: RDSEED, from the same generator as RDRAND",
+        },
+        PropertySpec {
+            name: "seed",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "the RDRAND/RDSEED generator's seed, mixed with the instance path \
+                      (default 0)",
         },
         PropertySpec {
             name: "mmx",
@@ -4690,6 +4899,9 @@ pub fn register_classes(reg: &mut Registry) -> Result<()> {
 ///   came from a build with no `XSETBV`, so nothing could have changed it.
 /// - **v9 → v10**, AVX: the sixteen `YMM` upper halves, zero. A v9 build had
 ///   no VEX encoding, so no instruction could have written them.
+/// - **v10 → v11**: `IA32_TSC_AUX`, zero (its reset value, and a v10 build
+///   had no `WRMSR` of it), and no `RDRAND` draws, which a v10 build could
+///   not make.
 ///
 /// `cpu.i8086` shares the encoding but is not bumped alongside, as it was
 /// not for the `MTRR` appends before these; it has no step here.
@@ -4710,6 +4922,12 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
             out.write_u64(0)?;
         }
         Ok(())
+    })?;
+    migrations.register(CLASS.name, 10, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_u64(0)?;
+        out.write_u64(0)
     })
 }
 
@@ -4735,10 +4953,16 @@ impl Device for X86 {
         self.translate_debug(va)
     }
 
-    fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
+    fn realize(&self, ctx: &mut RealizeCtx<'_>) -> Result<()> {
         // Nothing outward. A CPU with no address space cannot fetch, but
         // realize runs *before* the machine binds one — that check belongs to
         // `Instance::bind`, which is where the space arrives.
+        //
+        // The one thing only realize knows is this core's path, which is what
+        // makes its `RDRAND` stream its own rather than every sibling's
+        // (`core::rand`'s contract, point 3).
+        let seed = crate::core::rand::derive_seed(self.seed, ctx.path());
+        self.session.lock().state.seed_random(seed, 0);
         Ok(())
     }
 
@@ -4818,7 +5042,12 @@ impl Device for X86 {
             jit.flush();
         }
         if kind.is_power_on() {
+            // The generator's seed is configuration and survives; its
+            // position goes back to the start, so that a reset-and-rerun
+            // draws the same numbers (`core::rand`).
+            let seed = session.state.rng.seed();
             session.state = State::new(self.cfg.variant);
+            session.state.seed_random(seed, 0);
         } else {
             // A warm reset is a pulse on the RESET pin, and on an 8086 that is
             // not subtle: the sequence loads CS:IP itself, so what survives is
@@ -5043,6 +5272,11 @@ impl Device for X86 {
             w.write_u64(reg[0])?;
             w.write_u64(reg[1])?;
         }
+        // `IA32_TSC_AUX` and the `RDRAND` stream's position as a draw count
+        // — appended, and written whatever the features say, for the
+        // reasons above.
+        w.write_u64(state.sys.tsc_aux)?;
+        w.write_u64(state.rng_draws)?;
         Ok(())
     }
 
@@ -5215,6 +5449,13 @@ impl Device for X86 {
             let hi = r.read_u64()?;
             *ymm_hi = [lo, hi];
         }
+        state.sys.tsc_aux = r.read_u64()?;
+        // The seed is this core's configuration, not the snapshot's: the
+        // stream restarts from it and moves on by the draws the snapshot
+        // says were made (`core::rand`'s contract, point 2).
+        let draws = r.read_u64()?;
+        let seed = self.session.lock().state.rng.seed();
+        state.seed_random(seed, draws);
         // The translation-lookaside buffer is derived, so it is not in the
         // snapshot and starts empty — which is correct rather than merely
         // convenient, because the page tables it would cache have just been

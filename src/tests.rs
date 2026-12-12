@@ -1253,14 +1253,16 @@ fn a_machine_file_names_the_core_gives_it_two_spaces_and_it_runs() {
     );
 }
 
-/// A `cpu.x86` chunk from before XSAVE (v8) and from before AVX (v9)
-/// migrates to exactly what this build writes for the same processor.
+/// A `cpu.x86` chunk from before XSAVE (v8), from before AVX (v9) and from
+/// before `RDTSCP` and `RDRAND` (v10) migrates to exactly
+/// what this build writes for the same processor.
 ///
-/// Both hops appended to the end of the chunk, so the older encodings are this
+/// Every hop appended to the end of the chunk, so the older encodings are this
 /// one's prefix — which is what makes the fixture honest rather than a second
-/// reading of the same belief: v9 is the v10 bytes less the `YMM` upper halves,
-/// v8 those less `XCR0`, and the steps must put back exactly what a processor
-/// that never had the instructions would hold.
+/// reading of the same belief: v10 is the v11 bytes less `IA32_TSC_AUX` and
+/// the draw count, v9 those less the `YMM` upper
+/// halves, v8 those less `XCR0`, and the steps must put back exactly what a
+/// processor that never had the instructions would hold.
 #[test]
 fn an_older_chunk_migrates_to_what_this_build_writes() {
     use crate::core::state::StateReader;
@@ -1281,8 +1283,9 @@ fn an_older_chunk_migrates_to_what_this_build_writes() {
     }
     let bytes = writer.to_vec().unwrap();
     let reader = StateReader::new(&bytes).unwrap();
-    let (_, version, v10) = reader.load_raw("/cpu0").unwrap();
-    assert_eq!(version, 10);
+    let (_, version, v11) = reader.load_raw("/cpu0").unwrap();
+    assert_eq!(version, 11);
+    let v10 = &v11[..v11.len() - 8 - 8];
     let v9 = &v10[..v10.len() - 16 * 16];
     let v8 = &v9[..v9.len() - 8];
 
@@ -1291,12 +1294,12 @@ fn an_older_chunk_migrates_to_what_this_build_writes() {
         crate::cpu::x86::migrations(&mut m).expect("the component's migrations");
         m
     };
-    assert_eq!(table.steps_for("cpu.x86"), alloc::vec![8, 9]);
-    for (from, old) in [(8, v8), (9, v9)] {
+    assert_eq!(table.steps_for("cpu.x86"), alloc::vec![8, 9, 10]);
+    for (from, old) in [(8, v8), (9, v9), (10, v10)] {
         let up = table
-            .upgrade("cpu.x86", from, 10, Cow::Borrowed(old))
+            .upgrade("cpu.x86", from, 11, Cow::Borrowed(old))
             .unwrap_or_else(|e| panic!("v{from} does not upgrade: {e}"));
-        assert_eq!(&*up, v10, "v{from} migrates to this build's bytes");
+        assert_eq!(&*up, v11, "v{from} migrates to this build's bytes");
     }
 }
 
@@ -5103,7 +5106,7 @@ mod long_mode {
     const PS: u64 = 1 << 7;
 
     impl Pc {
-        fn write64(&self, addr: u64, value: u64) {
+        pub(super) fn write64(&self, addr: u64, value: u64) {
             for i in 0..8u64 {
                 self.ram
                     .write_u8(addr + i, (value >> (8 * i)) as u8)
@@ -5111,7 +5114,7 @@ mod long_mode {
             }
         }
 
-        fn read64(&self, addr: u64) -> u64 {
+        pub(super) fn read64(&self, addr: u64) -> u64 {
             let mut value = 0u64;
             for i in 0..8u64 {
                 value |= u64::from(self.ram.read_u8(addr + i).unwrap()) << (8 * i);
@@ -5140,7 +5143,7 @@ mod long_mode {
         /// Build a four-level identity map of the first 4 MiB out of two 2 MiB
         /// pages, add a 64-bit code descriptor at selector `0x18`, and give
         /// the interrupt descriptor table room for sixteen-byte entries.
-        fn prepare_long(&self) {
+        pub(super) fn prepare_long(&self) {
             self.write64(la::PML4, la::PDPT | MAP);
             self.write64(la::PDPT, la::PD | MAP);
             self.write64(la::PD, MAP | PS);
@@ -5164,7 +5167,7 @@ mod long_mode {
     /// then a far jump to a code segment with `L` set. Every step is a real
     /// instruction executed by the guest — the point is that nothing is done
     /// for it from outside.
-    fn enter_long_mode_code(target: u64) -> Vec<u8> {
+    pub(super) fn enter_long_mode_code(target: u64) -> Vec<u8> {
         let mut code = Vec::new();
         // mov eax, cr4 ; or eax, PAE ; mov cr4, eax
         code.extend_from_slice(&[0x0f, 0x20, 0xe0]);
@@ -5603,7 +5606,11 @@ mod long_mode {
             "OSXSAVE is CR4's, and CR4 has it clear"
         );
         let (_, ebx7, _, _) = cpuid64(v3, 7, 0);
-        assert_eq!(ebx7, (1 << 3) | (1 << 5) | (1 << 8), "BMI1, AVX2, BMI2");
+        assert_eq!(
+            ebx7,
+            1 | (1 << 3) | (1 << 5) | (1 << 8),
+            "FSGSBASE, BMI1, AVX2, BMI2"
+        );
         let (_, _, ecx8, _) = cpuid64(v3, 0x8000_0001, 0);
         assert_eq!(ecx8 & 0b10_0001, 0b10_0001, "LAHF-SAHF and LZCNT");
     }

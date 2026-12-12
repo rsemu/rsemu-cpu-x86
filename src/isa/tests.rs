@@ -55,6 +55,10 @@ fn every_declared_operation_is_reachable() {
                 || GROUP15.iter().any(|i| i.op == op)
                 || GROUP15_REG.iter().any(|i| i.op == op)
                 || GROUP7_XCR.iter().any(|i| i.op == op)
+                || GROUP7_RM7.iter().any(|i| i.op == op)
+                || GROUP9_REG.iter().any(|i| i.op == op)
+                || GROUP15_66.iter().any(|i| i.op == op)
+                || GROUP15_F3_REG.iter().any(|i| i.op == op)
                 || GROUP12.iter().any(|i| i.op == op)
                 || GROUP13.iter().any(|i| i.op == op)
                 || GROUP14.iter().any(|i| i.op == op)
@@ -73,10 +77,10 @@ fn every_declared_operation_is_reachable() {
                 || GROUP17.iter().any(|i| i.op == op)
                 || X87_MEM.iter().flatten().any(|i| i.op == op)
                 || X87_REG.iter().flatten().any(|i| i.op == op)
-                // `MOVHLPS` and `MOVLHPS` have no row of their own for the
-                // same reason `SWAPGS` has none: they are what `0F 12` and
-                // `0F 16` mean when the ModRM *mode* field says a register,
-                // and [`resolve_modrm`] is where that is decided.
+                // `MOVHLPS` and `MOVLHPS` have no row of their own: they are
+                // what `0F 12` and `0F 16` mean when the ModRM *mode* field
+                // says a register, and [`resolve_modrm`] is where that is
+                // decided.
                 || matches!(op, Op::MOVHLPS | Op::MOVLHPS)
                 // `VZEROUPPER` and `VZEROALL` are `0F 77`'s VEX encoding,
                 // which `VEX.L` divides between them.
@@ -84,15 +88,6 @@ fn every_declared_operation_is_reachable() {
                     && TABLE_0F[0x77].vex.form == VexForm::Alt(Op::VZEROUPPER))
     };
     for op in Op::ALL {
-        // `SWAPGS` is the one operation with no row of its own, and it is
-        // not an oversight: `0F 01 F8` differs from `INVLPG` only in the
-        // ModRM byte's *mode* field, which the table describes operands
-        // with rather than opcodes. The interpreter picks it out there,
-        // and this exception is written down so that adding a second one
-        // has to be argued for rather than noticed.
-        if *op == Op::SWAPGS {
-            continue;
-        }
         assert!(reachable(*op), "{op:?} is declared but unreachable");
     }
 }
