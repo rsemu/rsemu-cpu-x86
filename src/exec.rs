@@ -1825,7 +1825,7 @@ impl<'a> Exec<'a> {
                 self.entry = self.state.regs;
             }
             self.state.queue.flush();
-            self.deliver(fault);
+            self.deliver_fault(fault);
             return self.used;
         }
         // A repeat stopped part-way resumes at its prefix, and the
@@ -1888,8 +1888,9 @@ impl<'a> Exec<'a> {
     /// Note which enabled data breakpoints an access of `size` bytes at
     /// linear address `lin` hits.
     ///
-    /// `R/Wn = 01` fires on a write, `11` on a read or a write; `10` (I/O,
-    /// with `CR4.DE`) is not modelled and fires on nothing. A breakpoint
+    /// `R/Wn = 01` fires on a write, `11` on a read or a write; `10` is an
+    /// I/O breakpoint, which a memory access never hits ([`Exec::io_access`]
+    /// is where it does). A breakpoint
     /// covers `LENn` bytes — 1, 2, 8 or 4 for `00`, `01`, `10` and `11` —
     /// from its address with the low bits that length implies cleared, and an
     /// access hits it if any byte of the two overlaps (*Intel SDM* volume 3
@@ -2005,6 +2006,29 @@ impl<'a> Exec<'a> {
         self.deliver_from(first, Origin::Exception);
     }
 
+    /// [`Exec::deliver`] for a **fault** an instruction raised, with the
+    /// register file already rolled back to the instruction's start: the
+    /// frame it pushes carries `RF = 1`.
+    ///
+    /// "For any fault-class exception except a debug exception generated in
+    /// response to an instruction breakpoint, the value pushed for RF is 1"
+    /// (*Intel SDM* volume 3B §20.3.1.1). That is what lets the handler's
+    /// `IRET` restart the faulting instruction without its own instruction
+    /// breakpoint firing a second time. The instruction breakpoint is the one
+    /// fault that does not come through here (`Exec::instruction_breakpoint`
+    /// delivers its own), and a general-detect `#DB` does, as the rule says.
+    ///
+    /// The bit goes on again before each rung of the ladder, so an
+    /// exception raised while delivering this one — a `#PF` on the handler's
+    /// stack, say, which is a fault too — pushes it as well; the double
+    /// fault does not, being an abort, and pushes the `RF` the rolled-back
+    /// state holds. Every delivery path clears `RF` once the flags are on the
+    /// stack, so the handler itself runs with it clear. The 8086 has no `RF`.
+    pub(super) fn deliver_fault(&mut self, fault: Fault) {
+        let resume = !self.legacy();
+        self.deliver_ladder(fault, Origin::Exception, resume);
+    }
+
     /// [`Exec::deliver`] for an event that did not come from the instruction
     /// stream: `origin` describes `first` alone, because anything raised while
     /// delivering it — the `#GP` of a vector past the `IDT` limit, the `#DF`
@@ -2017,11 +2041,20 @@ impl<'a> Exec<'a> {
     /// `segment-not-present` and no interrupt, and a triple fault counts
     /// nothing at all, because shutdown enters no handler.
     pub(super) fn deliver_from(&mut self, first: Fault, origin: Origin) {
+        self.deliver_ladder(first, origin, false);
+    }
+
+    /// The ladder [`Exec::deliver_from`] and [`Exec::deliver_fault`] share:
+    /// `resume` sets `RF` in the flags each fault-class rung pushes.
+    fn deliver_ladder(&mut self, first: Fault, origin: Origin, resume: bool) {
         let mut current = first;
         let mut origin = origin;
         // Three attempts is the whole ladder: the event, the double fault, and
         // the shutdown that follows a fault during the double fault.
         for _ in 0..3 {
+            if resume && current.vector != VEC_DF {
+                self.state.regs.eflags |= flags::RF;
+            }
             self.nesting = self.nesting.saturating_add(1);
             match self.take_interrupt(current.vector, current.error, origin) {
                 Ok(()) => {
@@ -2703,6 +2736,36 @@ impl<'a> Exec<'a> {
             return;
         }
         self.io_write(port, size, value);
+    }
+
+    /// [`Exec::io_permitted`], then note the I/O breakpoints the access hits.
+    ///
+    /// With `CR4.DE` set, a breakpoint whose `R/Wn` is `10` fires on an `IN`,
+    /// `OUT`, `INS` or `OUTS` that touches any port in the `LENn` bytes from
+    /// its address (low bits masked as for a data breakpoint, the port
+    /// zero-extended to the register's width), as a **trap** after the
+    /// instruction — reported through the same `DR6.Bn` bits and the same
+    /// `#DB` as a data breakpoint (*Intel SDM* volume 3B §20.2.4, §20.2.5,
+    /// §20.3.1.2). Only an access the permission check let through can hit
+    /// one; one that faulted never happened. Without `CR4.DE` the encoding is
+    /// undefined and fires nothing, as on a 386 and a 486.
+    fn io_access(&mut self, port: u16, size: u8) -> Ex<()> {
+        self.io_permitted(port, size)?;
+        let dr = self.state.sys.dr;
+        if dr[7] & dr7::ENABLES != 0 && self.state.sys.cr4 & prot::cr4::DE != 0 && !self.legacy() {
+            let first = u64::from(port);
+            for n in 0..4 {
+                if !dr7::enabled(dr[7], n) || dr7::rw(dr[7], n) != dr7::IO {
+                    continue;
+                }
+                let len = dr7::len(dr[7], n);
+                let base = dr[n] & !(len - 1);
+                if first < base + len && base < first + u64::from(size) {
+                    self.db_hits |= 1 << n;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Check whether this privilege level may touch a port at all.
@@ -4197,7 +4260,7 @@ impl<'a> Exec<'a> {
                 } else {
                     Self::io_width(f.opsize)
                 };
-                self.io_permitted(port, width)?;
+                self.io_access(port, width)?;
                 let value = self.io_read_sized(port, width);
                 self.state.regs.write(0, width, false, u64::from(value));
             }
@@ -4208,7 +4271,7 @@ impl<'a> Exec<'a> {
                 } else {
                     Self::io_width(f.opsize)
                 };
-                self.io_permitted(port, width)?;
+                self.io_access(port, width)?;
                 let value = self.state.regs.read(0, width, false) as u32;
                 self.io_write_sized(port, width, value);
             }
@@ -5455,7 +5518,7 @@ impl<'a> Exec<'a> {
             Op::INSB | Op::INSW => {
                 let port = self.state.regs.word(2);
                 let width = Self::io_width(size);
-                self.io_permitted(port, width)?;
+                self.io_access(port, width)?;
                 let value = u64::from(self.io_read_sized(port, width));
                 self.write_mem(seg::ES, di, size, value)?;
                 self.advance(f, delta, false, true);
@@ -5463,7 +5526,7 @@ impl<'a> Exec<'a> {
             _ => {
                 let port = self.state.regs.word(2);
                 let width = Self::io_width(size);
-                self.io_permitted(port, width)?;
+                self.io_access(port, width)?;
                 let value = self.read_mem(src_seg, si, size)?;
                 self.io_write_sized(port, width, value as u32);
                 self.advance(f, delta, true, false);

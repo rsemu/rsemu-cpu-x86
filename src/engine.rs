@@ -1245,7 +1245,7 @@ pub(super) fn advance(
                 let len = cur_end.map_or(0, |end| end.wrapping_sub(f.pc).wrapping_add(1) as u8);
                 exec.fault_exit(fault, len);
             } else {
-                exec.deliver(fault);
+                exec.deliver_fault(fault);
             }
             let used = exec.used;
             drain(disp, bound, &mut exec);

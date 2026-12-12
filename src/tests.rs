@@ -3884,9 +3884,16 @@ fn a_task_switch_saves_the_outgoing_task_and_loads_the_incoming_one() {
             0xea, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, // jmp far 0x30:0
         ],
     );
+    // Every breakpoint enabled, locally and globally, on an address nothing
+    // executes: the switch clears `L0`-`L3` and leaves `G0`-`G3` (*Intel
+    // SDM* volume 3B §20.2.4).
+    let mut sys = pc.cpu.sys();
+    sys.dr = [0x7_0000, 0x7_0000, 0x7_0000, 0x7_0000, 0, 0, 0, 0xff];
+    pc.cpu.set_sys(sys);
     for _ in 0..4 {
         pc.cpu.step();
     }
+    assert_eq!(pc.cpu.sys().dr[7], 0xaa, "the local enables cleared");
     let regs = pc.regs();
     assert_eq!(regs.rax, 0x4444_4444, "the incoming task's registers");
     assert_eq!(regs.rip, 0x3300);

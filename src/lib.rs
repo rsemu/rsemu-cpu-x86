@@ -220,14 +220,16 @@
 //!   Vol 3A §20.2, §20.3). `CR4.VME`, `CR4.PVI` and the interrupt-redirection
 //!   bitmap are **not**, so `EFLAGS.VIF` and `VIP` still have no storage; a
 //!   monitor that wanted them would be told a mechanism exists behind them.
-//! - **The debug registers fire, most of them.** `DR7` arms execution
-//!   breakpoints (a `#DB` fault before the instruction, `RF` to step over)
-//!   and data breakpoints on writes or on reads and writes (a `#DB` trap after
-//!   it), each at one, two, four or eight bytes, with `DR6` saying which;
-//!   single step sets `DR6.BS`. Not modelled: I/O breakpoints (`R/W = 10`
-//!   with `CR4.DE`), general detect (`DR7.GD`), the `RF` of 1 a delivered
-//!   fault pushes, and a task switch clearing the local enables.
-//!   `TR6`/`TR7` store and do nothing. The *host's* execution breakpoints
+//! - **The debug registers fire.** `DR7` arms execution breakpoints (a `#DB`
+//!   fault before the instruction, `RF` to step over), data breakpoints on
+//!   writes or on reads and writes, and — with `CR4.DE` — I/O breakpoints on
+//!   port accesses (each a `#DB` trap after the instruction), at one, two,
+//!   four or eight bytes, with `DR6` saying which; single step sets
+//!   `DR6.BS`. General detect (`DR7.GD`) makes a debug-register `MOV` a `#DB`
+//!   fault with `DR6.BD`, and entering the handler clears it. Every other
+//!   fault pushes `RF = 1`, and a task switch clears the local enables.
+//!   Not modelled: the task-state segment's `T` bit (`DR6.BT`), which no
+//!   long-mode guest can reach. `TR6`/`TR7` store and do nothing. The *host's* execution breakpoints
 //!   ([`X86::add_breakpoint`]) are a separate mechanism and fire as an exit.
 //! - **No alignment check.** `CR0.AM` and `EFLAGS.AC` have storage; no `#AC`
 //!   is ever raised.

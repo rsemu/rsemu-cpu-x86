@@ -666,16 +666,23 @@ pub mod cr4 {
 /// Four breakpoints, each with a local and a global enable in the low byte —
 /// `L0 G0 L1 G1 …` — and a four-bit field from bit 16 up: `R/Wn`, the
 /// condition, then `LENn`, the length. The local enables differ from the
-/// global ones only in being cleared by a hardware task switch, which this
-/// core does not do; either one arms a breakpoint here.
+/// global ones only in being cleared by a hardware task switch
+/// (`Exec::switch_task`); either one arms a breakpoint.
 pub mod dr7 {
     /// Every enable bit, local and global, of all four breakpoints.
     pub const ENABLES: u64 = 0xff;
+    /// The four local enables, `L0`-`L3`: the ones a task switch clears.
+    pub const LOCAL: u64 = 0x55;
+    /// `GD`, general detect: a `MOV` to or from any debug register raises a
+    /// `#DB` fault with `DR6.BD` set instead of executing, and entering the
+    /// `#DB` handler clears this bit so the handler may use them.
+    pub const GD: u64 = 1 << 13;
     /// `R/Wn = 00`: break on executing the instruction at the address.
     pub const EXECUTE: u8 = 0b00;
     /// `R/Wn = 01`: break on a data write.
     pub const WRITE: u8 = 0b01;
-    /// `R/Wn = 10`: break on an I/O access, with `CR4.DE`. Not modelled.
+    /// `R/Wn = 10`: with `CR4.DE`, break on an I/O read or write of the port
+    /// the address names; without it, undefined, and here nothing.
     pub const IO: u8 = 0b10;
     /// `R/Wn = 11`: break on a data read or write, not a fetch.
     pub const ACCESS: u8 = 0b11;
@@ -716,6 +723,9 @@ pub mod dr7 {
 pub mod dr6 {
     /// `B0`-`B3`: which breakpoints' conditions were met.
     pub const B_ALL: u32 = 0xf;
+    /// `BD`: the exception is general detect — the instruction about to run
+    /// accesses a debug register while `DR7.GD` is set.
+    pub const BD: u32 = 1 << 13;
     /// `BS`: the exception was a single step (`EFLAGS.TF`).
     pub const BS: u32 = 1 << 14;
 }
@@ -2659,6 +2669,14 @@ impl Exec<'_> {
         } else {
             self.real_interrupt(vector)?;
         }
+        // Entering the debug-exception handler clears `DR7.GD`, so a handler
+        // for a general-detect fault can read and write the registers the bit
+        // protects (*Intel SDM* volume 3B §20.2.4). Any `#DB` the processor
+        // raises enters that handler; `INT 1` is a software interrupt that
+        // happens to share its vector, and is not one.
+        if vector == super::exec::VEC_DEBUG && origin == Origin::Exception {
+            self.state.sys.dr[7] &= !dr7::GD;
+        }
         self.lines.count_event(vector, origin);
         Ok(())
     }
@@ -3054,6 +3072,11 @@ impl Exec<'_> {
         // in the new task traps and the operating system can swap the
         // floating-point state lazily.
         self.state.sys.cr0 |= cr0::TS;
+        // And it clears the local breakpoint enables, `L0`-`L3`, which is the
+        // whole difference between them and the global ones: a breakpoint
+        // armed for one task does not follow the processor into the next
+        // (*Intel SDM* volume 3B §20.2.4).
+        self.state.sys.dr[7] &= !dr7::LOCAL;
         if self.state.sys.paging() {
             self.state.sys.cr3 = u64::from(cr3);
             self.state.tlb.flush();
@@ -4120,29 +4143,56 @@ impl Exec<'_> {
     /// `MOV r32, DRn`.
     ///
     /// The breakpoints `DR7` arms fire: execution breakpoints as a fault
-    /// before the instruction, data breakpoints as a trap after it, each
-    /// raising `#DB` with `DR6` saying which (`Exec::step`). What is not
-    /// modelled is listed in `docs/cpu/x86.md`: I/O breakpoints, general
-    /// detect (`DR7.GD`), and the task switch's clearing of the local enables.
+    /// before the instruction, data and I/O breakpoints as a trap after it,
+    /// each raising `#DB` with `DR6` saying which (`Exec::step`). See
+    /// [`Exec::debug_register`] for what a `MOV` to or from one checks.
     pub(super) fn read_debug(&mut self, index: u8) -> Ex<u64> {
-        self.require_ring0()?;
-        Ok(self.state.sys.dr[usize::from(Self::debug_index(index))])
+        let n = self.debug_register(index)?;
+        Ok(self.state.sys.dr[n])
     }
 
     /// `MOV DRn, r32`.
+    ///
+    /// In 64-bit mode the upper halves of `DR6` and `DR7` are reserved, and
+    /// writing a one into either is `#GP(0)` (*Intel SDM* volume 2, `MOV`
+    /// to/from debug registers, 64-bit mode exceptions).
     pub(super) fn write_debug(&mut self, index: u8, value: u64) -> Ex<()> {
-        self.require_ring0()?;
-        self.state.sys.dr[usize::from(Self::debug_index(index))] = value;
+        let n = self.debug_register(index)?;
+        if n >= 6 && self.sixty_four() && value >> 32 != 0 {
+            return Err(Fault::gp(0));
+        }
+        self.state.sys.dr[n] = value;
         Ok(())
     }
 
-    /// `DR4` and `DR5` alias `DR6` and `DR7` on a 386 and a 486.
-    const fn debug_index(index: u8) -> u8 {
-        match index & 7 {
+    /// The checks every `MOV` to or from a debug register makes, in order,
+    /// and the register it reaches (*Intel SDM* volume 2, `MOV`—Move to/from
+    /// Debug Registers; volume 3B §20.2.2, §20.2.4, §20.3.1.3):
+    ///
+    /// 1. privilege 0, or `#GP(0)` — which is also virtual-8086 mode's answer;
+    /// 2. `REX.R` naming `DR8` or above is `#UD`;
+    /// 3. with `CR4.DE` set, `DR4` and `DR5` are reserved and `#UD`; without
+    ///    it they alias `DR6` and `DR7`, as on a 386 and a 486;
+    /// 4. with `DR7.GD` set, **general detect**: a `#DB` *fault* before the
+    ///    instruction does anything, with `DR6.BD` set to say why. The
+    ///    delivery clears `GD` (`Exec::deliver_from`) so the handler can
+    ///    reach the registers it is protecting.
+    pub(super) fn debug_register(&mut self, index: u8) -> Ex<usize> {
+        self.require_ring0()?;
+        if index > 7 {
+            return Err(Fault::bare(VEC_UD));
+        }
+        let n = match index {
+            4 | 5 if self.state.sys.cr4 & cr4::DE != 0 => return Err(Fault::bare(VEC_UD)),
             4 => 6,
             5 => 7,
             other => other,
+        };
+        if self.state.sys.dr[7] & dr7::GD != 0 {
+            self.state.sys.dr[6] |= u64::from(dr6::BD);
+            return Err(Fault::bare(super::exec::VEC_DEBUG));
         }
+        Ok(usize::from(n))
     }
 
     /// `MOV r32, TRn`: the 386's translation-lookaside-buffer test registers.

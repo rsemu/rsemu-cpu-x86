@@ -801,6 +801,214 @@ fn a_data_breakpoint_is_delivered_to_the_guest() {
     assert_eq!(pc.cpu.sys().dr[6] & 0xf, 0b1000, "DR6.B3");
 }
 
+/// `RFLAGS.RF`, bit 16.
+const RF: u64 = 1 << 16;
+
+/// General detect: with `DR7.GD` set, a `MOV` from a debug register is a
+/// `#DB` *fault* — not executed, `RIP` on it, `DR6.BD` set, `RF = 1` in the
+/// frame as for every fault — and entering the handler clears `GD`, so the
+/// handler's own `MOV` from `DR6` runs (*Intel SDM* volume 3B §20.2.4,
+/// §20.3.1.3).
+#[test]
+fn general_detect_faults_a_debug_register_access() {
+    // mov rax, dr7 ; hlt — and the handler: mov rbx, dr6 ; hlt
+    let pc = long64(Features::X86_64, Engine::Interp, &[0x0f, 0x21, 0xf8, 0xf4]);
+    pc.idt64(u64::from(DB), 0x18, la::HANDLER);
+    pc.write(la::HANDLER, &[0x0f, 0x21, 0xf3, 0xf4]);
+    reach_64(&pc);
+    let mut r = pc.cpu.regs();
+    r.rax = 0x5555;
+    pc.cpu.set_regs(r);
+    let mut sys = pc.cpu.sys();
+    sys.dr[7] = 1 << 13; // GD
+    pc.cpu.set_sys(sys);
+    pc.run(10);
+    let r = pc.regs();
+    assert_eq!(r.rip, la::HANDLER + 4, "#DB taken, and the handler ran");
+    assert_eq!(r.rax, 0x5555, "the MOV did not execute");
+    assert_eq!(pc.read64(r.rsp), la::CODE64, "a fault: RIP on the MOV");
+    assert_ne!(pc.read64(r.rsp + 16) & RF, 0, "RF = 1 in the frame");
+    assert_eq!(r.eflags & flags::RF, 0, "and clear in the handler");
+    assert_eq!(pc.cpu.sys().dr[7] & (1 << 13), 0, "GD cleared on entry");
+    assert_ne!(r.rbx & (1 << 13), 0, "DR6.BD, read by the handler");
+
+    // As an exit it is a fault exit with vector 1 at the MOV.
+    let pc = long64(Features::X86_64, Engine::Interp, &[0x0f, 0x23, 0xc0, 0xf4]);
+    reach_64(&pc);
+    pc.cpu.set_exit_mask(ExitMask::USER);
+    let mut sys = pc.cpu.sys();
+    sys.dr[7] = 1 << 13;
+    pc.cpu.set_sys(sys);
+    let e = exit(&pc, 10_000).expect("an exit");
+    assert_eq!(e.reason, ExitReason::FAULT);
+    assert_eq!(FaultDetail::from_detail(e.detail).vector, DB);
+    assert_eq!(e.pc, la::CODE64);
+    assert_ne!(pc.cpu.sys().dr[6] & (1 << 13), 0, "DR6.BD");
+    assert_eq!(pc.cpu.sys().dr[0], 0, "the MOV to DR0 did not happen");
+}
+
+/// The other checks a debug-register `MOV` makes: `DR4` and `DR5` alias
+/// `DR6` and `DR7` until `CR4.DE` makes them `#UD`; `REX.R` naming `DR8` is
+/// `#UD`; and in 64-bit mode a one in the upper half of `DR6` or `DR7` is
+/// `#GP(0)` (*Intel SDM* volume 2, `MOV`—Move to/from Debug Registers).
+#[test]
+fn debug_extensions_and_the_reserved_halves() {
+    // mov rax, dr5 — `DR7` without `CR4.DE`.
+    let pc = long64(Features::X86_64, Engine::Interp, &[0x0f, 0x21, 0xe8, 0xf4]);
+    reach_64(&pc);
+    let mut sys = pc.cpu.sys();
+    sys.dr[7] = 0x400;
+    pc.cpu.set_sys(sys);
+    pc.run(10);
+    assert_eq!(pc.regs().rax, 0x400, "DR5 is DR7");
+
+    let ud = |cr4_de: bool, code: &[u8]| {
+        let pc = long64(Features::X86_64, Engine::Interp, code);
+        pc.idt64(UD, 0x18, la::HANDLER);
+        pc.idt64(GP, 0x18, la::HANDLER2);
+        pc.write(la::HANDLER, &[0xf4]);
+        pc.write(la::HANDLER2, &[0xf4]);
+        reach_64(&pc);
+        if cr4_de {
+            let mut sys = pc.cpu.sys();
+            sys.cr4 |= cr4::DE;
+            pc.cpu.set_sys(sys);
+        }
+        pc.run(10);
+        pc.regs().rip
+    };
+    assert_eq!(
+        ud(true, &[0x0f, 0x21, 0xe8, 0xf4]),
+        la::HANDLER + 1,
+        "DR5 with DE"
+    );
+    assert_eq!(
+        ud(true, &[0x0f, 0x23, 0xe0, 0xf4]),
+        la::HANDLER + 1,
+        "DR4 with DE"
+    );
+    assert_eq!(
+        ud(false, &[0x44, 0x0f, 0x21, 0xc0, 0xf4]),
+        la::HANDLER + 1,
+        "DR8"
+    );
+    // mov rax, 1 << 32 ; mov dr7, rax / mov dr6, rax / mov dr3, rax
+    for (dr, faults) in [(7u8, true), (6, true), (3, false)] {
+        let mut code = mov_rax(1 << 32);
+        code.extend_from_slice(&[0x0f, 0x23, 0xc0 | (dr << 3), 0xf4]);
+        let rip = ud(false, &code);
+        if faults {
+            assert_eq!(rip, la::HANDLER2 + 1, "DR{dr}'s upper half is reserved");
+        } else {
+            assert_eq!(rip, la::CODE64 + code.len() as u64, "DR{dr} is an address");
+        }
+    }
+}
+
+/// Every fault but an instruction breakpoint pushes `RF = 1`, on every
+/// engine — a translated block's fault comes through the same delivery —
+/// and an instruction breakpoint pushes the `RF` it found (*Intel SDM*
+/// volume 3B §20.3.1.1).
+#[test]
+fn a_fault_pushes_rf_and_an_instruction_breakpoint_does_not() {
+    for engine in engines() {
+        // mov rax, 1 << 63 ; mov rbx, [rax] — non-canonical, #GP(0)
+        let mut code = mov_rax(1 << 63);
+        code.extend_from_slice(&[0x48, 0x8b, 0x18, 0xf4]);
+        let pc = long64(Features::X86_64, engine, &code);
+        pc.idt64(GP, 0x18, la::HANDLER);
+        pc.write(la::HANDLER, &[0xf4]);
+        pc.run(200);
+        let r = pc.regs();
+        assert_eq!(r.rip, la::HANDLER + 1, "{engine:?}: #GP taken");
+        assert_eq!(
+            pc.read64(r.rsp + 8),
+            la::CODE64 + 10,
+            "{engine:?}: on the load"
+        );
+        assert_ne!(pc.read64(r.rsp + 24) & RF, 0, "{engine:?}: RF = 1 pushed");
+        assert_eq!(r.eflags & flags::RF, 0, "{engine:?}: clear in the handler");
+    }
+
+    // ud2 — and a #UD, with no error code.
+    let pc = long64(Features::X86_64, Engine::Interp, &[0x0f, 0x0b]);
+    pc.idt64(UD, 0x18, la::HANDLER);
+    pc.write(la::HANDLER, &[0xf4]);
+    pc.run(200);
+    let r = pc.regs();
+    assert_eq!(r.rip, la::HANDLER + 1);
+    assert_ne!(pc.read64(r.rsp + 16) & RF, 0, "#UD pushes RF = 1");
+
+    // An instruction breakpoint on a `nop`: RF = 0 in the frame, so the
+    // handler's own decision — set it in the frame — is what steps over it.
+    let pc = long64(Features::X86_64, Engine::Interp, &[0x90, 0xf4]);
+    pc.idt64(u64::from(DB), 0x18, la::HANDLER);
+    pc.write(la::HANDLER, &[0xf4]);
+    reach_64(&pc);
+    let mut sys = pc.cpu.sys();
+    sys.dr[0] = la::CODE64;
+    sys.dr[7] = 1 << 1; // G0, execute
+    pc.cpu.set_sys(sys);
+    pc.run(10);
+    let r = pc.regs();
+    assert_eq!(r.rip, la::HANDLER + 1);
+    assert_eq!(pc.read64(r.rsp), la::CODE64);
+    assert_eq!(
+        pc.read64(r.rsp + 16) & RF,
+        0,
+        "the breakpoint pushes RF = 0"
+    );
+}
+
+/// With `CR4.DE`, `R/Wn = 10` is an I/O breakpoint: a trap after an `IN` or
+/// `OUT` touching a port in the breakpoint's range, `DR6.Bn` saying which;
+/// without `CR4.DE` it fires on nothing (*Intel SDM* volume 3B §20.2.4,
+/// §20.2.5, §20.3.1.2).
+#[test]
+fn an_io_breakpoint_traps_after_the_port_access() {
+    // mov dx, 0x61 ; in al, dx ; mov dx, 0x5e ; in eax, dx ;
+    // mov dx, 0x60 ; out dx, al ; hlt
+    let code = [
+        0x66, 0xba, 0x61, 0x00, 0xec, 0x66, 0xba, 0x5e, 0x00, 0xed, 0x66, 0xba, 0x60, 0x00, 0xee,
+        0xf4,
+    ];
+    let in_al = la::CODE64 + 4;
+    let in_eax = la::CODE64 + 9;
+    let out = la::CODE64 + 14;
+    let traps = |de: bool, len: u64| -> Vec<u64> {
+        let pc = long64(Features::X86_64, Engine::Interp, &code);
+        reach_64(&pc);
+        pc.cpu.set_exit_mask(ExitMask::USER.with(ExitReason::HALT));
+        let mut sys = pc.cpu.sys();
+        if de {
+            sys.cr4 |= cr4::DE;
+        }
+        sys.dr[1] = 0x60;
+        // G1, R/W1 = 10, LEN1
+        sys.dr[7] = (1 << 3) | (0b10 << 20) | (len << 22);
+        pc.cpu.set_sys(sys);
+        let mut at = Vec::new();
+        loop {
+            let e = exit(&pc, 10_000).expect("an exit");
+            if e.reason == ExitReason::HALT {
+                return at;
+            }
+            assert_eq!(e.reason, ExitReason::FAULT);
+            assert_eq!(FaultDetail::from_detail(e.detail).vector, DB);
+            assert_eq!(pc.cpu.sys().dr[6] & 0xf, 0b10, "DR6.B1");
+            assert_eq!(pc.cpu.regs().rip, e.pc + u64::from(e.len), "a trap");
+            at.push(e.pc);
+        }
+    };
+    assert_eq!(traps(true, 0b00), [in_eax, out], "one byte at 0x60");
+    assert_eq!(
+        traps(true, 0b01),
+        [in_al, in_eax, out],
+        "two bytes, 0x60-0x61"
+    );
+    assert!(traps(false, 0b01).is_empty(), "undefined without CR4.DE");
+}
+
 // ---- The host's queries: CPUID and the XSAVE area ---------------------------
 
 /// `X86::cpuid` answers what the instruction loads.
