@@ -10,6 +10,19 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.0](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.3.0...v0.4.0) - 2026-12-12
+
+### Added
+
+- *(cpu-x86)* general detect, RF in fault frames, I/O breakpoints, and task-switch local enables
+- *(cpu-x86)* restore compacted XSAVE areas through xrstor_area
+- *(cpu-x86)* RDPID
+- *(cpu-x86)* declare the time-stamp counter's rate and report it in CPUID
+
+### Other
+
+- *(cpu-x86)* expect RDPID where the decode tests said it was absent
+- *(cpu-x86)* fix the rustdoc links that broke the -D warnings build
 ## [0.3.0](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.2.1...v0.3.0) - 2026-12-12
 
 ### Added
