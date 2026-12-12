@@ -889,7 +889,8 @@ fn xsave_area_matches_the_instruction() {
     );
 
     // A component left out of `rfbm` is neither saved nor restored; a
-    // reserved `MXCSR` bit and a compacted header are refused whole.
+    // reserved `MXCSR` bit, and a compacted header whose `XSTATE_BV` names
+    // components its `XCOMP_BV` does not lay out, are refused whole.
     let sse_only = pc.cpu.xsave_area(xcr0::SSE);
     assert_eq!(sse_only[512], 0b010);
     assert!(sse_only[576..].iter().all(|b| *b == 0), "no AVX component");
@@ -904,6 +905,146 @@ fn xsave_area_matches_the_instruction() {
         "too short"
     );
     assert_eq!(pc.cpu.sse(), sse, "and a refusal changed nothing");
+}
+
+/// `XSAVEC64` into guest memory, then the image straight back through
+/// `X86::xrstor_area`: the compacted format round-trips, and the rules that
+/// differ from the standard form's hold.
+#[test]
+fn xrstor_area_reads_the_area_xsavec_writes() {
+    const AREA: u64 = 0x2_c000;
+    // xor ecx, ecx ; mov eax, 7 ; xor edx, edx ; xsetbv ;
+    // vpcmpeqd ymm3, ymm3, ymm3 ; fld1 ; fldpi ; <extra> ;
+    // mov eax, 7 ; xor edx, edx ; mov rdi, AREA ; xsavec64 [rdi] ; hlt
+    let program = |extra: &[u8]| {
+        let mut code = alloc::vec![
+            0x31, 0xc9, 0xb8, 0x07, 0x00, 0x00, 0x00, 0x31, 0xd2, 0x0f, 0x01, 0xd1, 0xc5, 0xe5,
+            0x76, 0xdb, 0xd9, 0xe8, 0xd9, 0xeb,
+        ];
+        code.extend_from_slice(extra);
+        code.extend_from_slice(&[0xb8, 0x07, 0x00, 0x00, 0x00, 0x31, 0xd2, 0x48, 0xbf]);
+        code.extend_from_slice(&AREA.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x0f, 0xc7, 0x27, 0xf4]);
+        let pc = Pc::with_features(Variant::X86_64, Features::X86_64_V3);
+        let pc = run64_on(pc, cr4::OSFXSR | cr4::OSXMMEXCPT | cr4::OSXSAVE, &code);
+        assert_eq!(
+            pc.regs().rip,
+            la::CODE64 + code.len() as u64,
+            "ran to the hlt"
+        );
+        pc
+    };
+    let guest_area = |pc: &Pc, len: u64| -> Vec<u8> {
+        (0..len)
+            .map(|i| pc.ram.read_u8(AREA + i).unwrap())
+            .collect()
+    };
+
+    // Everything in use: XCOMP_BV is RFBM with bit 63, and AVX's 256 bytes
+    // follow the header unaligned.
+    let pc = program(&[]);
+    let area = guest_area(&pc, 832);
+    assert_eq!(area[512], 0b111, "XSTATE_BV");
+    assert_eq!(
+        area[520..528],
+        (0b111u64 | 1 << 63).to_le_bytes(),
+        "XCOMP_BV"
+    );
+    let x87 = pc.cpu.x87();
+    let sse = pc.cpu.sse();
+    assert_ne!(sse.ymm_hi[3], [0; 2], "YMM3's upper half is in the area");
+    pc.cpu.set_x87(crate::cpu::x86::fpu::X87::new());
+    pc.cpu.set_sse(crate::cpu::x86::fpu::Sse::new());
+    pc.cpu
+        .xrstor_area(&area, 0b111)
+        .expect("a compacted area XSAVEC wrote");
+    assert_eq!(pc.cpu.sse(), sse, "XMM, YMM upper halves and MXCSR back");
+    // The x87 selectors are not in the 64-bit image, so the comparison is
+    // of what the image holds.
+    let back = pc.cpu.x87();
+    for i in 0..8 {
+        assert_eq!(back.raw(i), x87.raw(i), "ST({i})");
+    }
+    assert_eq!(back.status, x87.status);
+    assert_eq!(back.control, x87.control);
+    assert_eq!(back.abridged_tag(), x87.abridged_tag());
+    // The same state as a standard area agrees with what a standard save
+    // of the original would have been: one state, two formats.
+    let standard = pc.cpu.xsave_area(0b111);
+    pc.cpu.set_sse(crate::cpu::x86::fpu::Sse::new());
+    pc.cpu.xrstor_area(&standard, 0b111).expect("standard");
+    assert_eq!(pc.cpu.sse(), sse);
+
+    // `ymm3` all ones, then `vzeroupper`: AVX not in use, so XSAVEC leaves
+    // it out of XSTATE_BV and writes nothing for it. Restoring puts the
+    // upper halves in their initial configuration, whatever they held.
+    let pc = program(&[0xc5, 0xf8, 0x77]);
+    let area = guest_area(&pc, 832);
+    assert_eq!(area[512], 0b011, "AVX at its initial configuration");
+    let mut dirty = pc.cpu.sse();
+    dirty.ymm_hi[5] = [1, 2];
+    pc.cpu.set_sse(dirty);
+    pc.cpu.xrstor_area(&area, 0b111).expect("valid");
+    assert_eq!(pc.cpu.sse().ymm_hi, [[0; 2]; 16], "initialised, not read");
+
+    // MXCSR is the SSE component's in the compacted form: with XSTATE_BV[1]
+    // clear it is reset to 1F80h even when AVX is requested, and AVX alone
+    // does not touch it — where the standard form loads it for either.
+    let mut sse_init = area.clone();
+    sse_init[512] = 0b001;
+    let mut odd = pc.cpu.sse();
+    odd.mxcsr = 0x1f80 ^ 0x6000; // round toward zero
+    pc.cpu.set_sse(odd);
+    pc.cpu.xrstor_area(&sse_init, 0b100).expect("AVX alone");
+    assert_eq!(pc.cpu.sse().mxcsr, odd.mxcsr, "AVX alone leaves MXCSR");
+    pc.cpu.xrstor_area(&sse_init, 0b110).expect("SSE and AVX");
+    assert_eq!(pc.cpu.sse().mxcsr, 0x1f80, "reset with the SSE component");
+    assert_eq!(pc.cpu.sse().xmm, [[0; 2]; 16]);
+
+    // A component RFBM requests that XCOMP_BV does not lay out is put in
+    // its initial configuration, and a component XCOMP_BV does lay out
+    // moves the ones after it.
+    let pc = program(&[]);
+    let area = guest_area(&pc, 832);
+    let sse = pc.cpu.sse();
+    let mut no_avx = area[..576].to_vec();
+    no_avx[512..520].copy_from_slice(&0b011u64.to_le_bytes());
+    no_avx[520..528].copy_from_slice(&(0b011u64 | 1 << 63).to_le_bytes());
+    pc.cpu
+        .xrstor_area(&no_avx, 0b111)
+        .expect("576 bytes are enough");
+    assert_eq!(pc.cpu.sse().ymm_hi, [[0; 2]; 16]);
+    assert_eq!(pc.cpu.sse().xmm, sse.xmm);
+
+    // Refusals, each leaving the core as it was.
+    let before = pc.cpu.sse();
+    let refuse = |bytes: &[u8], rfbm: u64, why: &str| {
+        assert!(pc.cpu.xrstor_area(bytes, rfbm).is_err(), "{why}");
+        assert_eq!(pc.cpu.sse(), before, "{why}: nothing changed");
+    };
+    let mut bad = area.clone();
+    bad[520..528].copy_from_slice(&(0b1011u64 | 1 << 63).to_le_bytes());
+    refuse(&bad, 0b111, "XCOMP_BV names a component the part lacks");
+    let mut bad = area.clone();
+    bad[520..528].copy_from_slice(&(0b011u64 | 1 << 63).to_le_bytes());
+    refuse(&bad, 0b111, "XSTATE_BV names AVX, XCOMP_BV does not");
+    let mut bad = area.clone();
+    bad[560] = 1;
+    refuse(&bad, 0b111, "a reserved header byte");
+    let mut bad = area.clone();
+    bad[24..28].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    refuse(&bad, 0b010, "a reserved MXCSR bit it would load");
+    refuse(&area[..700], 0b111, "too short for AVX");
+
+    // A part with FXSR and no XSAVE has no compacted form to read.
+    let fx = Pc::with_features(Variant::X86_64, Features::X86_64);
+    assert!(fx.cpu.xrstor_area(&area, 0b011).is_err());
+    let mut legacy = area.clone();
+    legacy[520..528].fill(0);
+    legacy[512] = 0b011;
+    fx.cpu
+        .xrstor_area(&legacy[..576], 0b011)
+        .expect("its standard area");
 }
 
 // ---- The snapshot ------------------------------------------------------------

@@ -4485,26 +4485,34 @@ impl X86 {
         xsave::image(features, &session.state, rfbm)
     }
 
-    /// Load the components `rfbm` names from a standard-format XSAVE area —
-    /// the converse of [`xsave_area`](X86::xsave_area), with `XRSTOR`'s rules.
+    /// Load the components `rfbm` names from an XSAVE area — the converse of
+    /// [`xsave_area`](X86::xsave_area), with `XRSTOR`'s rules.
     ///
-    /// A component whose `XSTATE_BV` bit is clear goes to its initial
-    /// configuration rather than being read; `MXCSR` is loaded whenever the
-    /// SSE or AVX component is requested; and the area is checked whole
-    /// before anything changes, so a refused one leaves the core as it was.
-    /// `rfbm` is masked as for `xsave_area`.
+    /// Either format, as `XCOMP_BV[63]` says: the standard one
+    /// [`xsave_area`](X86::xsave_area) and `XSAVE` write, or the compacted
+    /// one `XSAVEC` writes (*Intel SDM* volume 1 §13.8.1, §13.8.2). A
+    /// component whose `XSTATE_BV` bit is clear goes to its initial
+    /// configuration rather than being read, as does one a compacted area
+    /// does not lay out; `MXCSR` is loaded whenever the SSE or AVX component
+    /// is requested from a standard area, and with the SSE component's state
+    /// alone from a compacted one; and the area is checked whole before
+    /// anything changes, so a refused one leaves the core as it was. `rfbm`
+    /// is masked as for `xsave_area`.
     ///
     /// # Errors
     ///
     /// [`Error::State`] if the area is shorter than the requested components
-    /// need, is in the compacted format, names a component this part does not
-    /// have, has a reserved header byte set, or has a reserved `MXCSR` bit
-    /// set — each of which `XRSTOR` refuses with `#GP`.
+    /// need, names a component this part does not have, has a reserved header
+    /// byte set, has a reserved bit set in an `MXCSR` it would load, or is
+    /// compacted with an `XSTATE_BV` bit its `XCOMP_BV` lacks — each of which
+    /// `XRSTOR` refuses with `#GP` — or is compacted on a part without XSAVE,
+    /// which has no compacted form to read.
     pub fn xrstor_area(&self, area: &[u8], rfbm: u64) -> Result<()> {
         let features = self.xsave_features();
+        let compaction = self.cfg.features.xsave;
         let mut session = self.session.lock();
         let mut state = session.state.clone();
-        xsave::restore(features, &mut state, area, rfbm).map_err(|why| {
+        xsave::restore(features, &mut state, area, rfbm, compaction).map_err(|why| {
             Error::State(alloc::format!(
                 "not an XSAVE area this core restores: {why:?}"
             ))

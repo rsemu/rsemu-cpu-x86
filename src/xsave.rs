@@ -60,7 +60,9 @@
 //! packed one after another from byte 576 in component order, only the
 //! requested ones present, `XCOMP_BV` recording which, and only the components
 //! in use actually written. `XRSTOR` reads either format, told apart by
-//! `XCOMP_BV[63]` (§13.8).
+//! `XCOMP_BV[63]` (§13.8), and so does the host's [`restore`] behind
+//! `X86::xrstor_area`: a host that keeps a guest's state in the compacted format
+//! hands it back as it is.
 //!
 //! `XSAVES` and `XRSTORS` are not implemented: their only purpose beyond
 //! `XSAVEC` is *supervisor* state components selected by `IA32_XSS`, and this
@@ -340,39 +342,69 @@ fn in_use(state: &State) -> u64 {
 pub(super) enum Refused {
     /// Shorter than the components it is asked to restore need.
     Short,
-    /// The header is not one `XRSTOR` would accept: a compacted area, a
-    /// component named that `rfbm` does not cover, or a reserved header byte
-    /// set.
+    /// The header is not one `XRSTOR` would accept: a compacted area on a
+    /// part without the compaction extensions, a component named that the
+    /// part does not have, a component in `XSTATE_BV` a compacted area's
+    /// `XCOMP_BV` does not lay out, or a reserved header byte set.
     Header,
     /// `MXCSR` with a reserved bit set, which `XRSTOR` refuses with `#GP`.
     Mxcsr,
 }
 
-/// Load the components `rfbm` names from a standard-format area into
-/// `state`, as `XRSTOR` does — what `X86::xrstor_area` does.
+/// Where each extended component sits in a **compacted** area whose
+/// `XCOMP_BV` is `xcomp_bv`: packed from [`EXTENDED`] in component order,
+/// each one 64-byte aligned first if its `CPUID.(0Dh,i):ECX[1]` says so
+/// (*Intel SDM* volume 1 §13.4.3) — the walk `XSAVEC` makes when it writes
+/// one (`Exec::xsave`). `None` for a component the area does not lay out.
+fn compacted_offsets(xcomp_bv: u64) -> impl Iterator<Item = (Component, Option<u32>)> {
+    let mut at = EXTENDED;
+    COMPONENTS.iter().map(move |c| {
+        if xcomp_bv & (1 << c.bit) == 0 {
+            return (*c, None);
+        }
+        if c.align64 {
+            at = at.next_multiple_of(64);
+        }
+        let here = at;
+        at += c.size;
+        (*c, Some(here))
+    })
+}
+
+/// Load the components `rfbm` names from an XSAVE area into `state`, as
+/// `XRSTOR` does — what `X86::xrstor_area` does.
 ///
-/// The layout [`image`] writes, and `XRSTOR`'s rules for it (*Intel SDM*
-/// volume 1 §13.8): a component whose `XSTATE_BV` bit is clear goes to its
-/// initial configuration rather than being read, `MXCSR` is loaded whenever
-/// SSE or AVX is requested, and the area is validated whole before anything
-/// changes. `rfbm` is masked with what the part supports, as for [`image`].
-/// Only the standard format: a compacted area (`XCOMP_BV[63]`) is refused.
+/// Either format, told apart by `XCOMP_BV[63]` as the instruction tells them
+/// apart (*Intel SDM* volume 1 §13.8), with the checks of each:
+///
+/// - **standard** (§13.8.1): `XSTATE_BV` names only components the part
+///   has, and header bytes 8-23 are zero. A component whose `XSTATE_BV` bit
+///   is clear goes to its initial configuration rather than being read, and
+///   `MXCSR` is loaded whenever SSE or AVX is requested.
+/// - **compacted** (§13.8.2), accepted only when `compaction` says the part
+///   has the compaction extensions (`CPUID.(0Dh,1):EAX[1]`, which `XSAVEC`
+///   needs too): `XCOMP_BV` names only components the part has, `XSTATE_BV`
+///   only components `XCOMP_BV` names, and header bytes 16-63 are zero. The
+///   extended components are where [`compacted_offsets`] puts them; one that
+///   `rfbm` requests and `XCOMP_BV` does not lay out goes to its initial
+///   configuration; and `MXCSR` belongs to the SSE component outright —
+///   loaded with it, reset to `1F80h` with it, and untouched by AVX.
+///
+/// The area is validated whole before anything changes. `rfbm` is masked
+/// with what the part supports, as for [`image`]: the host stands in for
+/// `XCR0`.
 pub(super) fn restore(
     features: Features,
     state: &mut State,
     area: &[u8],
     rfbm: u64,
+    compaction: bool,
 ) -> Result<(), Refused> {
     let supported = xcr0_supported(features);
     let rfbm = rfbm & supported;
     let wide = features.long;
     let count: u8 = if wide { 16 } else { 8 };
-    let need = COMPONENTS
-        .iter()
-        .filter(|c| rfbm & (1 << c.bit) != 0)
-        .map(|c| c.offset + c.size)
-        .fold(EXTENDED, u32::max) as usize;
-    if area.len() < need {
+    if area.len() < EXTENDED as usize {
         return Err(Refused::Short);
     }
     let q = |at: usize| u64::from_le_bytes(area[at..at + 8].try_into().unwrap_or([0; 8]));
@@ -380,18 +412,55 @@ pub(super) fn restore(
     let w = |at: usize| u16::from_le_bytes([area[at], area[at + 1]]);
     let header = HEADER as usize;
     let xstate_bv = q(header);
-    if xstate_bv & !supported != 0 || q(header + 8) != 0 || q(header + 16) != 0 {
+    let xcomp_bv = q(header + 8);
+    let compacted = xcomp_bv & COMPACTED != 0;
+    if compacted {
+        let named = xcomp_bv & !COMPACTED;
+        let reserved = (2..8).fold(0, |acc, i| acc | q(header + 8 * i));
+        if !compaction || named & !supported != 0 || xstate_bv & !named != 0 || reserved != 0 {
+            return Err(Refused::Header);
+        }
+    } else if xstate_bv & !supported != 0 || xcomp_bv != 0 || q(header + 16) != 0 {
         return Err(Refused::Header);
     }
-    let new_mxcsr = if rfbm & (xcr0::SSE | xcr0::AVX) != 0 {
-        let value = d(24);
-        if value & !mxcsr::WRITABLE != 0 {
-            return Err(Refused::Mxcsr);
+    // Where each requested extended component is read from, if it is read.
+    let placed: alloc::vec::Vec<(Component, Option<u32>)> = if compacted {
+        compacted_offsets(xcomp_bv)
+            .filter(|(c, _)| rfbm & (1 << c.bit) != 0)
+            .collect()
+    } else {
+        COMPONENTS
+            .iter()
+            .filter(|c| rfbm & (1 << c.bit) != 0)
+            .map(|c| (*c, Some(c.offset)))
+            .collect()
+    };
+    let need = placed
+        .iter()
+        .filter_map(|(c, at)| at.map(|at| at + c.size))
+        .fold(EXTENDED, u32::max) as usize;
+    if area.len() < need {
+        return Err(Refused::Short);
+    }
+    // `MXCSR`: the standard form loads it for either vector component; the
+    // compacted form only with the SSE component's state, and resets it when
+    // that component is requested and not in the area.
+    let new_mxcsr = if compacted {
+        if rfbm & xcr0::SSE == 0 {
+            None
+        } else if xstate_bv & xcr0::SSE != 0 {
+            Some(d(24))
+        } else {
+            Some(mxcsr::RESET)
         }
-        Some(value)
+    } else if rfbm & (xcr0::SSE | xcr0::AVX) != 0 {
+        Some(d(24))
     } else {
         None
     };
+    if new_mxcsr.is_some_and(|value| value & !mxcsr::WRITABLE != 0) {
+        return Err(Refused::Mxcsr);
+    }
     if rfbm & xcr0::X87 != 0 {
         let mut x = X87::new();
         if xstate_bv & xcr0::X87 != 0 {
@@ -440,14 +509,15 @@ pub(super) fn restore(
     if let Some(value) = new_mxcsr {
         state.sse.mxcsr = value;
     }
-    for c in COMPONENTS.iter().filter(|c| rfbm & (1 << c.bit) != 0) {
-        if xstate_bv & (1 << c.bit) != 0 {
-            let words: alloc::vec::Vec<u64> = (0..(c.words)(count) as usize)
-                .map(|i| q(c.offset as usize + 8 * i))
-                .collect();
-            (c.load)(state, count, Some(&words));
-        } else {
-            (c.load)(state, count, None);
+    for (c, at) in placed {
+        match at {
+            Some(at) if xstate_bv & (1 << c.bit) != 0 => {
+                let words: alloc::vec::Vec<u64> = (0..(c.words)(count) as usize)
+                    .map(|i| q(at as usize + 8 * i))
+                    .collect();
+                (c.load)(state, count, Some(&words));
+            }
+            _ => (c.load)(state, count, None),
         }
     }
     Ok(())
