@@ -17,4 +17,9 @@ jobs:
     uses: rsemu/.github/.github/workflows/crate-ci.yml@master
     with:
       no-std-features: cpu-x86
+      # The translated engine with the arm64 backend as its host (`jit-host`),
+      # held to the interpreter by its own tests. Moved from rsemu's
+      # aarch64-jit workflow, whose --lib filter matched nothing once the
+      # engine left rsemu.
+      arm64-tests: cargo test --release --all-features --lib engine
 
