@@ -5122,7 +5122,7 @@ pub static I8086_CLASS: DeviceClass = DeviceClass {
 ///
 /// If another family already claimed one of the classes or migration steps.
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
-    c.family("cpu-x86", |c| {
+    c.versioned_family("cpu-x86", crate::VERSION, |c| {
         #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
         c.add_trace_hook(trace::HOOK);
         // The narrow view first: it is what a lookup with no instance to
