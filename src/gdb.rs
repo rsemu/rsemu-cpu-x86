@@ -288,7 +288,7 @@ fn i386_write(chunk: &mut [u8], index: usize, data: &[u8]) -> Access {
 /// architecture`, which the description then validates against either.
 pub static I386: Arch = Arch {
     class: &super::CLASS,
-    verified_version: 10,
+    verified_version: 11,
     features: &[Feature::whole("org.gnu.gdb.i386.core")],
     architecture: None,
     regs: &I386_REGS,
@@ -495,7 +495,7 @@ fn amd64_write(chunk: &mut [u8], index: usize, data: &[u8]) -> Access {
 /// add. Same reason `cpu::arm::gdb::A64` leaves `org.gnu.gdb.aarch64.fpu` out.
 pub static AMD64: Arch = Arch {
     class: &super::CLASS,
-    verified_version: 10,
+    verified_version: 11,
     features: &[Feature::whole("org.gnu.gdb.i386.core")],
     architecture: Some("i386:x86-64"),
     regs: &AMD64_REGS,
@@ -506,3 +506,25 @@ pub static AMD64: Arch = Arch {
     }),
     computed: Some(&AMD64_COMPUTED),
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each map's offsets were checked against one version of the chunk. A
+    /// state change that bumps [`super::CLASS`] must re-read `save` and move
+    /// this crate's maps in the same commit; rsemu's umbrella used to be the
+    /// only place that noticed, after the release.
+    #[test]
+    fn every_map_matches_the_chunk_version_it_reads() {
+        for arch in [&I386, &AMD64, &I8086] {
+            assert!(
+                arch.check(),
+                "{}: written against version {}, the class is at {}",
+                arch.class.name,
+                arch.verified_version,
+                arch.class.version
+            );
+        }
+    }
+}
