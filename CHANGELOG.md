@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.1](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.0...v0.4.1) - 2026-12-13
+
+### Fixed
+
+- *(cpu-x86)* move the gdb register maps to state version 11
 ## [0.4.0](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.3.0...v0.4.0) - 2026-12-12
 
 ### Added
