@@ -211,7 +211,7 @@
 //!   where a doubleword write zero-extends;
 //! * **`AH`, `CH`, `DH` and `BH`** — byte register numbers four to seven,
 //!   which are the *top* halves of the first four registers and are why
-//!   [`Opcode::EXTRACT`](crate::ir::Opcode::EXTRACT)'s documentation names
+//!   [`Opcode::EXTRACT`](rsemu_ir::Opcode::EXTRACT)'s documentation names
 //!   x86. One form reached them;
 //! * **`Lifter::ea`'s SIB arm** — a base, a scaled index, "no index" and "no
 //!   base" — which nothing generated at all, because every memory form was
@@ -289,10 +289,10 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::core::device::DebugTranslation;
-use crate::core::error::BusError;
-use crate::core::space::{AddressSpace, MemAttrs, MemResult, RamStore, Region};
-use crate::ir::{InsnStart, Interp, IrHost, MemOp, Outcome, RegSlot, verify};
+use rsemu_core::device::DebugTranslation;
+use rsemu_core::error::BusError;
+use rsemu_core::space::{AddressSpace, MemAttrs, MemResult, RamStore, Region};
+use rsemu_ir::{InsnStart, Interp, IrHost, MemOp, Outcome, RegSlot, verify};
 
 use super::exec::{Exec, State};
 use super::isa::{Bits, seg};
@@ -306,11 +306,11 @@ use super::prot::{SegReg, Sys, ar, cr0, cr4, efer};
 use super::{Config, Lines, Regs, Variant, X86, flags};
 
 #[cfg(feature = "jit")]
-use crate::core::value::Width;
+use rsemu_core::value::Width;
 #[cfg(feature = "jit")]
-use crate::ir::AccessKind;
+use rsemu_ir::AccessKind;
 #[cfg(feature = "jit")]
-use crate::jit::{
+use rsemu_jit::{
     BlockCache, Context as TlbContext, DirtyPages, Dispatcher, Entry, Epoch, FastMem, Frontend,
     Stop, StoreLog, Tlb, Translation,
 };
@@ -1457,7 +1457,7 @@ struct Segments {
 fn linear_of(segs: &Segments, mem: &MemOp, addr: u64) -> MemResult<u64> {
     match mem.seg {
         Some(sr) => segs.linear(sr.0, addr, mem.size.bytes()),
-        None if crate::cpu::x86::prot::canonical(addr) => Ok(addr),
+        None if crate::prot::canonical(addr) => Ok(addr),
         None => Err(BusError::Protected),
     }
 }
@@ -1481,7 +1481,7 @@ impl Segments {
             // instruction, in the same state.
             return Err(BusError::Protected);
         }
-        Ok(crate::cpu::x86::prot::linear32(self.base[sr], offset))
+        Ok(crate::prot::linear32(self.base[sr], offset))
     }
 }
 
@@ -1660,9 +1660,7 @@ impl Host {
             let answer = match (mem.seg, value) {
                 (Some(sr), None) => exec.read_mem(sr.0, addr, size),
                 (Some(sr), Some(v)) => exec.write_mem(sr.0, addr, size, v).map(|()| 0),
-                (None, _) if !crate::cpu::x86::prot::canonical(addr) => {
-                    Err(crate::cpu::x86::exec::Fault::gp(0))
-                }
+                (None, _) if !crate::prot::canonical(addr) => Err(crate::exec::Fault::gp(0)),
                 (None, None) => exec.linear_read(addr, size),
                 (None, Some(v)) => exec.linear_write(addr, size, v).map(|()| 0),
             };
@@ -1728,7 +1726,7 @@ impl Host {
         // a distinction this harness folds into `BusError::Protected` along
         // with every other fault. See `lift::STACK`.
         if mem.space == lift::TRANSFER || mem.space == lift::STACK {
-            return if crate::cpu::x86::prot::canonical(addr) {
+            return if crate::prot::canonical(addr) {
                 Ok(0)
             } else {
                 Err(BusError::Protected)
@@ -1932,7 +1930,7 @@ fn dispatcher(compiled: bool) -> Dispatcher {
     ))]
     if compiled {
         return disp.with_backend(
-            crate::jit::host::Engine::new().expect("the kernel gave a W^X code buffer"),
+            rsemu_jit::host::Engine::new().expect("the kernel gave a W^X code buffer"),
         );
     }
     let _ = compiled;
@@ -2220,7 +2218,7 @@ impl Frontend<CachedHost> for Lifter {
     /// It also *names* the block: the physical page this resolved to goes into
     /// the world, and `Frontend::key` — which the dispatcher asks next — reads
     /// it. There is deliberately no other way to obtain that number.
-    fn enter(&mut self, pc: u64, host: &mut CachedHost) -> crate::core::error::Result<Entry> {
+    fn enter(&mut self, pc: u64, host: &mut CachedHost) -> rsemu_core::error::Result<Entry> {
         let Origin::Paged { .. } = self.world.origin else {
             return Ok(Entry::Ready);
         };
@@ -2241,7 +2239,7 @@ impl Frontend<CachedHost> for Lifter {
         RIP
     }
 
-    fn translate(&mut self, pc: u64) -> crate::core::error::Result<Translation> {
+    fn translate(&mut self, pc: u64) -> rsemu_core::error::Result<Translation> {
         // Out of guest RAM, not out of the case's `Vec<u8>`: a store that
         // rewrote an instruction has to be visible here, or the whole
         // self-modifying-code mechanism is untested.
@@ -2395,9 +2393,7 @@ impl CachedHost {
             let answer = match (mem.seg, value) {
                 (Some(sr), None) => exec.read_mem(sr.0, addr, size),
                 (Some(sr), Some(v)) => exec.write_mem(sr.0, addr, size, v).map(|()| 0),
-                (None, _) if !crate::cpu::x86::prot::canonical(addr) => {
-                    Err(crate::cpu::x86::exec::Fault::gp(0))
-                }
+                (None, _) if !crate::prot::canonical(addr) => Err(crate::exec::Fault::gp(0)),
                 (None, None) => exec.linear_read(addr, size),
                 (None, Some(v)) => exec.linear_write(addr, size, v).map(|()| 0),
             };
@@ -2438,7 +2434,7 @@ impl CachedHost {
         // a distinction this harness folds into `BusError::Protected` along
         // with every other fault. See `lift::STACK`.
         if mem.space == lift::TRANSFER || mem.space == lift::STACK {
-            return if crate::cpu::x86::prot::canonical(addr) {
+            return if crate::prot::canonical(addr) {
                 Ok(0)
             } else {
                 Err(BusError::Protected)
@@ -2518,7 +2514,7 @@ impl StoreLog for CachedHost {
 /// on this host and by the descriptor cache on a real core. The backend's
 /// inlined probe tags on the address it is handed, so it would be tagging on a
 /// number one translation short — and the frontend says so in the block, since
-/// `cpu::x86::lift` gives every [`MemOp`] a [`SegId`](crate::ir::SegId).
+/// `cpu::x86::lift` gives every [`MemOp`] a [`SegId`](rsemu_ir::SegId).
 ///
 /// So the backend refuses to inline a segmented access (`Compiler::inlinable`)
 /// and this host offers nothing, which is the same answer said twice.

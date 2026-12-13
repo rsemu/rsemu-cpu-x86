@@ -4,7 +4,7 @@
 //! The level-3 seam (`core::exec`) on this core. The rules every reason
 //! follows are in `docs/cpu/x86.md` ("Exits to the host"); this file holds
 //! the configuration and the two small public types an x86 consumer needs to
-//! read an [`Exit`](crate::core::exec::Exit) — [`VectorSet`] going in and
+//! read an [`Exit`](rsemu_core::exec::Exit) — [`VectorSet`] going in and
 //! [`FaultDetail`] coming out.
 //!
 //! **Configuration, not architectural state.** None of it is in the snapshot
@@ -14,7 +14,7 @@
 use ::core::ops::Range;
 use alloc::vec::Vec;
 
-use crate::core::exec::{ExitMask, ExitReason};
+use rsemu_core::exec::{ExitMask, ExitReason};
 
 /// A set of the 256 interrupt vectors — which `INT n` instructions leave the
 /// core as [`ExitReason::SYSCALL`] rather than going through the guest's
@@ -80,7 +80,7 @@ impl VectorSet {
     }
 }
 
-/// The x86 reading of [`Exit::detail`](crate::core::exec::Exit::detail) for an
+/// The x86 reading of [`Exit::detail`](rsemu_core::exec::Exit::detail) for an
 /// [`ExitReason::FAULT`]: the exception vector and, where the vector pushes
 /// one, its error code.
 ///
@@ -98,7 +98,7 @@ impl VectorSet {
 /// an [`Option`] for the reason `exec::Fault`'s is: whether a vector has one
 /// at all is part of its definition, and `#GP(0)` is not "no error code".
 ///
-/// [`Exit`]: crate::core::exec::Exit
+/// [`Exit`]: rsemu_core::exec::Exit
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FaultDetail {
     /// The exception vector.
@@ -111,7 +111,7 @@ impl FaultDetail {
     /// Bit 8: an error code is present.
     const ERROR_VALID: u64 = 1 << 8;
 
-    /// Pack into an [`Exit::detail`](crate::core::exec::Exit::detail).
+    /// Pack into an [`Exit::detail`](rsemu_core::exec::Exit::detail).
     #[must_use]
     pub const fn to_detail(self) -> u64 {
         let vector = self.vector as u64;
@@ -121,7 +121,7 @@ impl FaultDetail {
         }
     }
 
-    /// Unpack an [`Exit::detail`](crate::core::exec::Exit::detail).
+    /// Unpack an [`Exit::detail`](rsemu_core::exec::Exit::detail).
     #[must_use]
     pub const fn from_detail(detail: u64) -> FaultDetail {
         FaultDetail {

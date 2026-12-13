@@ -1,7 +1,7 @@
 use super::*;
-use crate::cpu::x86::prot::{SegReg, ar, cr0};
-use crate::ir::{Liveness, bitfield_parts, verify};
+use crate::prot::{SegReg, ar, cr0};
 use alloc::vec;
+use rsemu_ir::{Liveness, bitfield_parts, verify};
 
 /// Where the test programs live: page-aligned, and far enough from zero
 /// that a small negative displacement does not wrap into nothing.
@@ -347,8 +347,8 @@ fn the_cache_key_separates_every_policy_and_every_world() {
 fn long_sys() -> Sys {
     let mut sys = liftable_sys();
     sys.cr0 |= cr0::PG;
-    sys.cr4 |= crate::cpu::x86::prot::cr4::PAE;
-    sys.efer |= crate::cpu::x86::prot::efer::LME | crate::cpu::x86::prot::efer::LMA;
+    sys.cr4 |= crate::prot::cr4::PAE;
+    sys.efer |= crate::prot::efer::LME | crate::prot::efer::LMA;
     let cs = &mut sys.segs[usize::from(seg::CS)];
     // `L` set and `D` clear, which is the one combination that means
     // 64-bit mode; `L` with `D` is reserved.
@@ -1323,7 +1323,7 @@ fn dead_code_elimination_has_already_run_and_the_block_still_verifies() {
     // here and settling it anywhere else would leave every consumer to
     // remember. Running it again must therefore change nothing.
     let l = plain(&[0x01, 0xc8, 0x29, 0xd9, 0x83, 0xc0, 0x07]);
-    let again = crate::ir::eliminate_dead_code(&l.block);
+    let again = rsemu_ir::eliminate_dead_code(&l.block);
     verify(&again).expect("still well formed");
     assert_eq!(again.insts(), l.block.insts());
 }

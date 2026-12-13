@@ -64,7 +64,7 @@
 //! volume 3 §2.5 and table 2-2 for `CR0.EM`/`CR0.TS`. No copyleft emulator was
 //! consulted (`CLAUDE.md`, provenance).
 
-use crate::float::{B32, B64, Round, binary};
+use rsemu_float::{B32, B64, Round, binary};
 
 #[cfg(doc)]
 use super::fpu::X87;

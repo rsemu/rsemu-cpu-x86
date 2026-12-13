@@ -1,6 +1,6 @@
 //! Executing the x87 escapes and the SSE instructions.
 //!
-//! The arithmetic is [`crate::float`]'s and the registers are [`super::fpu`]'s;
+//! The arithmetic is [`rsemu_float`]'s and the registers are [`super::fpu`]'s;
 //! what is here is the *instruction* layer between them — operand plumbing,
 //! the stack discipline, the condition codes, and the three exception gates.
 //!
@@ -34,7 +34,7 @@
 //!
 //! `F2XM1`, `FYL2X`, `FYL2XP1`, `FPTAN`, `FPATAN`, `FSIN`, `FCOS` and
 //! `FSINCOS` deliver the **correctly rounded** result, from
-//! [`crate::float::elementary`]: within the architectural accuracy bound on
+//! [`rsemu_float::elementary`]: within the architectural accuracy bound on
 //! every part, and the same bits on every host. Precision control does not
 //! apply to them — it governs a closed list of instructions (*Intel SDM*
 //! volume 1 §8.1.5.2) — so they always round to 64 bits, in the direction
@@ -71,10 +71,10 @@
 //! the control-register gating. No copyleft emulator or soft-float library was
 //! consulted (`CLAUDE.md`, provenance).
 
-use crate::core::sync;
-use crate::float::elementary::{self, Elementary};
-use crate::float::x87::{self as f80, F80, Precision};
-use crate::float::{B32, B64, Category, Env, Flags, Round, binary};
+use rsemu_core::sync;
+use rsemu_float::elementary::{self, Elementary};
+use rsemu_float::x87::{self as f80, F80, Precision};
+use rsemu_float::{B32, B64, Category, Env, Flags, Round, binary};
 
 use super::exec::{Ex, Exec, Fault, VEC_MF, VEC_NM, VEC_UD, VEC_XM};
 use super::flags;
@@ -94,7 +94,7 @@ use super::prot::{cr0, cr4};
 /// keeps them to more than 64 bits internally. This pushes the
 /// round-to-nearest encoding whatever `RC` says.
 mod konst {
-    use crate::float::x87::F80;
+    use rsemu_float::x87::F80;
 
     /// `+1.0`.
     pub(super) const ONE: F80 = F80::new(0x3fff, 0x8000_0000_0000_0000);
@@ -2453,7 +2453,7 @@ pub(super) fn shuffle(op: Op, dst: [u64; 2], src: [u64; 2], imm: u8) -> [u64; 2]
 /// and their double-precision counterparts, and with `DAZ` set a
 /// subnormal must compare **equal** to zero rather than merely close to
 /// it.
-fn compare_operand<F: crate::float::Format>(v: u64, env: Env) -> (u64, Flags) {
+fn compare_operand<F: rsemu_float::Format>(v: u64, env: Env) -> (u64, Flags) {
     if !matches!(
         binary::classify::<F>(v),
         Category::PositiveSubnormal | Category::NegativeSubnormal
@@ -2504,7 +2504,7 @@ fn operand_flags(operands: Flags, unordered: bool) -> Flags {
 }
 
 /// The comparison behind `COMISS`/`UCOMISS`, at one format.
-fn ordered_pair<F: crate::float::Format>(
+fn ordered_pair<F: rsemu_float::Format>(
     a: u64,
     b: u64,
     signalling: bool,
@@ -2542,7 +2542,7 @@ fn ordered_pair<F: crate::float::Format>(
 /// `NGT_US`, `FALSE_OQ`, `NEQ_OQ`, `GE_OS`, `GT_OS`, `TRUE_UQ` — and 16-31
 /// repeat 0-15 with the signalling column flipped. So one table of sixteen
 /// and one bit.
-pub(super) fn predicate<F: crate::float::Format>(
+pub(super) fn predicate<F: rsemu_float::Format>(
     a: u64,
     b: u64,
     which: u8,
@@ -2726,7 +2726,7 @@ pub(super) fn arith(op: Op, dst: [u64; 2], src: [u64; 2], env: Env) -> ([u64; 2]
 }
 
 /// One element of an SSE arithmetic operation.
-fn arith_lane<F: crate::float::Format>(op: Op, a: u64, b: u64, env: Env) -> (u64, Flags) {
+fn arith_lane<F: rsemu_float::Format>(op: Op, a: u64, b: u64, env: Env) -> (u64, Flags) {
     match op {
         Op::ADDPS | Op::ADDSS | Op::ADDPD | Op::ADDSD => binary::add::<F>(a, b, env),
         Op::SUBPS | Op::SUBSS | Op::SUBPD | Op::SUBSD => binary::sub::<F>(a, b, env),
@@ -2877,7 +2877,7 @@ pub(super) fn fused(
 ///   `z` raises invalid only for a signaling one. IEEE 754-2019 §7.2 leaves
 ///   that case to the implementation; `float`'s own `fma` raises invalid,
 ///   which is the RISC-V and ARM answer and not this one.
-fn fma_element<F: crate::float::Format>(
+fn fma_element<F: rsemu_float::Format>(
     x: u64,
     y: u64,
     z: u64,

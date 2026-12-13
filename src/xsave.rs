@@ -90,7 +90,7 @@ use super::exec::{Ex, Exec, Fault, State, VEC_NM, VEC_UD};
 use super::fpu::{X87, mxcsr};
 use super::isa::{Fields, Op};
 use super::prot::{cr0, cr4, xcr0};
-use crate::float::x87::F80;
+use rsemu_float::x87::F80;
 
 /// Where the header starts: straight after the legacy region.
 pub(super) const HEADER: u64 = 512;

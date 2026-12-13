@@ -2,7 +2,7 @@
 //!
 //! CLAUDE.md, "CPU cores": an IR frontend *is differentially tested against the
 //! interpreter forever*, and the interpreter is the oracle. The comparison
-//! itself lives in [`cpu::x86::differential`], because
+//! itself lives in [`rsemu_cpu_x86::differential`], because
 //! `fuzz_targets/x86_lift.rs` drives the same functions; this file is the half
 //! of it that runs in a plain `cargo test`, offline, with no fuzzer and no
 //! downloaded corpus.

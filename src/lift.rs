@@ -1,4 +1,4 @@
-//! The x86 frontend: guest instructions lifted into [`ir::Block`](crate::ir::Block)s.
+//! The x86 frontend: guest instructions lifted into [`ir::Block`](rsemu_ir::Block)s.
 //!
 //! The second frontend for `ROADMAP.md` §9's translation IR, after
 //! `cpu::riscv::lift`. RISC-V went first because it has **no condition flags**
@@ -70,7 +70,7 @@
 //!
 //! # Flags: computed as temporaries, published lazily, and elided where dead
 //!
-//! [`ir`](crate::ir)'s decision 1 says flags are ordinary temporaries rather
+//! [`ir`](rsemu_ir)'s decision 1 says flags are ordinary temporaries rather
 //! than a packed word or a deferred `{op, a, b, result}` triple, and names x86
 //! as the reason the triple cannot work: `AF` comes from `(a ^ b ^ r) & 0x10`
 //! for `ADD`, from bit 4 of the *result* for `SHL` because the microcode is an
@@ -148,7 +148,7 @@
 //!
 //! # Ticks, and where a block has to end
 //!
-//! [`ir`](crate::ir)'s decision 2: a tick count is a hashed *output*, so a
+//! [`ir`](rsemu_ir)'s decision 2: a tick count is a hashed *output*, so a
 //! block that charges differently from the interpreter fails the phase-5
 //! state-hash gate. On a 386 or 486 `exec` charges at exactly
 //! three kinds of site:
@@ -230,7 +230,7 @@
 //! `ld`/`st` carries a linear address; under paging somebody has to turn it
 //! into a physical one, charge the guest walk when it misses, and take the
 //! fall-through walk that sets a page's dirty bit on the first write. That
-//! somebody is the [`IrHost`](crate::ir::IrHost), and the answer is
+//! somebody is the [`IrHost`](rsemu_ir::IrHost), and the answer is
 //! `cpu::riscv::engine`'s: **not a memory path that agrees with the
 //! interpreter's, the interpreter's**. `Exec::read_mem` and `Exec::write_mem`
 //! are what `Exec::step` itself calls — the segment check, the translation
@@ -738,9 +738,9 @@
 
 use alloc::vec::Vec;
 
-use crate::core::error::{Error, Result};
-use crate::core::value::Width;
-use crate::ir::{
+use rsemu_core::error::{Error, Result};
+use rsemu_core::value::Width;
+use rsemu_ir::{
     AccessKind, Align, Block, BlockBuilder, Cond, Const, Endian, InsnStart, MemOp, MemSpace,
     Opcode, RegSlot, SegId, Sign, Temp, Type, bitfield_aux, eliminate_dead_code, hoist_slot_reads,
 };
@@ -881,7 +881,7 @@ pub const PAGE_MASK: u64 = PAGE_SIZE - 1;
 /// live map *is* the pre-instruction state, and `cpu::x86::engine`'s fault
 /// path publishes it and hands the fault to `Exec::deliver` without
 /// re-executing anything. What was missing is a way for a block to *say*
-/// "fault here", and [`IrHost`](crate::ir::IrHost)'s only failing methods are
+/// "fault here", and [`IrHost`](rsemu_ir::IrHost)'s only failing methods are
 /// its load and its store — everything else in the op set returns a value.
 /// So the check is spelled as the access it architecturally is: an
 /// [`AccessKind::Fetch`] of the target, which either may be fetched from or
@@ -1321,8 +1321,8 @@ pub enum Smc {
     ///
     /// The default, and the only policy that is both cheap and sound under
     /// paging. It emits nothing: what it asks is that the caller's
-    /// [`IrHost`](crate::ir::IrHost) answer
-    /// [`spent`](crate::ir::IrHost::spent) `true` at the first guest
+    /// [`IrHost`](rsemu_ir::IrHost) answer
+    /// [`spent`](rsemu_ir::IrHost::spent) `true` at the first guest
     /// instruction boundary after such a store. See the module docs.
     #[default]
     HostGuard,
@@ -1460,7 +1460,7 @@ pub enum Stop {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lifted {
     /// The block. Always ends in a terminator and always passes
-    /// [`verify`](crate::ir::verify).
+    /// [`verify`](rsemu_ir::verify).
     pub block: Block,
     /// Why lifting stopped.
     pub stop: Stop,
@@ -1472,7 +1472,7 @@ pub struct Lifted {
     /// retires: a trace inlines one side of every branch it merges, and
     /// leaving through a side exit retires only the instructions on the path
     /// taken. Anything that needs what retired counts boundaries instead —
-    /// [`Interp::boundaries`](crate::ir::Interp::boundaries).
+    /// [`Interp::boundaries`](rsemu_ir::Interp::boundaries).
     pub insns: usize,
     /// The **physical** page the bytes were read from — what a guest store is
     /// matched against, and what `jit::Translation::page` wants.
@@ -1632,7 +1632,7 @@ pub fn lift<S: InsnSource>(
 // The block bound is one page and the translation runtime matches blocks to
 // guest stores by page, so the two numbers have to be the same one.
 #[cfg(feature = "jit")]
-const _: () = assert!(PAGE_SIZE == crate::jit::PAGE_SIZE);
+const _: () = assert!(PAGE_SIZE == rsemu_jit::PAGE_SIZE);
 
 // ---------------------------------------------------------------------------
 // The plan: what an encoding means, decided before anything is emitted
@@ -1920,7 +1920,7 @@ struct Lifter<'a> {
     ///
     /// `Some` exactly while the last bus transaction the block made was one the
     /// backend may have served itself. Cleared by an access that goes through
-    /// [`IrHost::load`](crate::ir::IrHost::load), because that latches
+    /// [`IrHost::load`](rsemu_ir::IrHost::load), because that latches
     /// `State::open_bus` for real and a stale temporary published over it would
     /// be a state-hash divergence.
     ob: Option<Temp>,

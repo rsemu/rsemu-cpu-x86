@@ -8,8 +8,8 @@
 
 use super::long_mode::{cpuid64, faults64, la, run64_on};
 use super::*;
-use crate::core::props::Props;
-use crate::cpu::x86::prot::msr;
+use crate::prot::msr;
+use rsemu_core::props::Props;
 
 /// `#UD`.
 const UD: u64 = 6;
@@ -259,7 +259,7 @@ fn rdpid_reads_tsc_aux() {
 /// The decoder and the disassembler agree on it.
 #[test]
 fn rdpid_decodes_and_disassembles() {
-    use crate::cpu::x86::isa::{Bits, Gen, decode_stream_as};
+    use crate::isa::{Bits, Gen, decode_stream_as};
     let decode = |bits: Bits, bytes: &[u8]| {
         let mut at = 0usize;
         decode_stream_as(Gen::I386, bits, &mut || {
@@ -278,7 +278,7 @@ fn rdpid_decodes_and_disassembles() {
     assert_eq!(decode(Bits::B64, &[0x0f, 0xc7, 0xf8]).insn.op, Op::RDSEED);
 
     let listing = |bits: Bits, bytes: &[u8]| {
-        let d = crate::cpu::x86::disasm::disassemble_as(Gen::I386, bits, 0, 0x1000, bytes);
+        let d = crate::disasm::disassemble_as(Gen::I386, bits, 0, 0x1000, bytes);
         alloc::format!("{d}")
     };
     assert_eq!(listing(Bits::B64, &[0xf3, 0x0f, 0xc7, 0xf8]), "rdpid rax");

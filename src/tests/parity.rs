@@ -12,11 +12,11 @@
 
 use super::long_mode::{cpuid64, enter_long_mode_code, faults64, la, run64_on};
 use super::*;
-use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason, ExitingCore};
-use crate::core::props::Props;
-use crate::core::sched::Budget;
-use crate::cpu::x86::prot::{cr4, dr6, msr, xcr0};
-use crate::cpu::x86::{Engine, FaultDetail};
+use crate::prot::{cr4, dr6, msr, xcr0};
+use crate::{Engine, FaultDetail};
+use rsemu_core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason, ExitingCore};
+use rsemu_core::props::Props;
+use rsemu_core::sched::Budget;
 
 /// `#UD`, `#GP`, `#PF` and `#DB`.
 const UD: u64 = 6;
@@ -109,7 +109,7 @@ fn reach_64(pc: &Pc) {
 /// unprefixed members permits exactly that.
 #[test]
 fn group_15_decodes_each_prefix_as_its_own_instruction() {
-    use crate::cpu::x86::isa::{Bits, Gen, decode_stream_as};
+    use crate::isa::{Bits, Gen, decode_stream_as};
     let decode = |bytes: &[u8]| {
         let mut at = 0usize;
         decode_stream_as(Gen::I386, Bits::B64, &mut || {
@@ -194,7 +194,7 @@ fn group_15_decodes_each_prefix_as_its_own_instruction() {
 
 #[test]
 fn the_disassembler_names_the_new_instructions() {
-    use crate::cpu::x86::disasm::disassemble_as;
+    use crate::disasm::disassemble_as;
     let at64 = |bytes: &[u8]| {
         let d = disassemble_as(isa::Gen::I386, isa::Bits::B64, 0, 0x1000, bytes);
         alloc::format!("{d}")
@@ -422,7 +422,7 @@ fn rdrand_and_rdseed_draw_a_seeded_deterministic_stream() {
 
     let a = draw(both, Some(7));
     // `core::rand::Stream` from the same seed is the reference.
-    let mut stream = crate::core::rand::Stream::new(7);
+    let mut stream = rsemu_core::rand::Stream::new(7);
     let first = stream.next_u64();
     let second = stream.next_u64();
     let third = stream.next_u64();
@@ -473,7 +473,7 @@ fn the_seed_property_and_a_reset_decide_the_stream() {
     let stream_of = |cpu: &X86| cpu.session.lock().state.rng;
     // Before realize the seed is the property's.
     assert_eq!(stream_of(&cpu).seed(), 0, "seeded at realize, not before");
-    let seed = crate::core::rand::derive_seed(5, "/cpu0");
+    let seed = rsemu_core::rand::derive_seed(5, "/cpu0");
     cpu.session.lock().state.seed_random(seed, 0);
     let mut s = cpu.session.lock();
     let one = s.state.random();
@@ -484,7 +484,7 @@ fn the_seed_property_and_a_reset_decide_the_stream() {
     assert_eq!(s.state.rng_draws, 0, "and starts the stream over");
     assert_eq!(s.state.random(), one);
     assert_ne!(
-        crate::core::rand::derive_seed(5, "/cpu1"),
+        rsemu_core::rand::derive_seed(5, "/cpu1"),
         seed,
         "a second core's path gives a second stream"
     );
@@ -1080,8 +1080,8 @@ fn xsave_area_matches_the_instruction() {
     // Put it back over a cleared state. The x87 selectors are not in the
     // 64-bit image, so the comparison is of what the image holds.
     let sse = pc.cpu.sse();
-    pc.cpu.set_x87(crate::cpu::x86::fpu::X87::new());
-    pc.cpu.set_sse(crate::cpu::x86::fpu::Sse::new());
+    pc.cpu.set_x87(crate::fpu::X87::new());
+    pc.cpu.set_sse(crate::fpu::Sse::new());
     pc.cpu
         .xrstor_area(&image, xcr0::X87 | xcr0::SSE | xcr0::AVX)
         .expect("a valid area");
@@ -1157,8 +1157,8 @@ fn xrstor_area_reads_the_area_xsavec_writes() {
     let x87 = pc.cpu.x87();
     let sse = pc.cpu.sse();
     assert_ne!(sse.ymm_hi[3], [0; 2], "YMM3's upper half is in the area");
-    pc.cpu.set_x87(crate::cpu::x86::fpu::X87::new());
-    pc.cpu.set_sse(crate::cpu::x86::fpu::Sse::new());
+    pc.cpu.set_x87(crate::fpu::X87::new());
+    pc.cpu.set_sse(crate::fpu::Sse::new());
     pc.cpu
         .xrstor_area(&area, 0b111)
         .expect("a compacted area XSAVEC wrote");
@@ -1175,7 +1175,7 @@ fn xrstor_area_reads_the_area_xsavec_writes() {
     // The same state as a standard area agrees with what a standard save
     // of the original would have been: one state, two formats.
     let standard = pc.cpu.xsave_area(0b111);
-    pc.cpu.set_sse(crate::cpu::x86::fpu::Sse::new());
+    pc.cpu.set_sse(crate::fpu::Sse::new());
     pc.cpu.xrstor_area(&standard, 0b111).expect("standard");
     assert_eq!(pc.cpu.sse(), sse);
 
@@ -1258,7 +1258,7 @@ fn xrstor_area_reads_the_area_xsavec_writes() {
 /// byte-identical.
 #[test]
 fn the_new_state_round_trips_through_a_snapshot() {
-    use crate::core::state::StateReader;
+    use rsemu_core::state::StateReader;
     let features = Features {
         rdseed: true,
         ..Features::X86_64_V3
@@ -1276,7 +1276,7 @@ fn the_new_state_round_trips_through_a_snapshot() {
         let mut writer = StateWriter::new(shape);
         {
             let mut chunk = writer
-                .chunk("/cpu0", "cpu.x86", crate::cpu::x86::CLASS.version)
+                .chunk("/cpu0", "cpu.x86", crate::CLASS.version)
                 .unwrap();
             pc.cpu.save(&mut chunk).unwrap();
         }

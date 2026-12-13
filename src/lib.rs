@@ -65,7 +65,7 @@
 //! descriptors and interrupt gates with their interrupt-stack table; the
 //! canonical-address rule; and `SYSCALL`, `SYSRET` and `SWAPGS`.
 //!
-//! **The x87 unit** ([`fpu`], and [`crate::float`] for the arithmetic): the
+//! **The x87 unit** ([`fpu`], and [`rsemu_float`] for the arithmetic): the
 //! eight-register rotating stack with its tag word, the control word's
 //! precision and rounding control, the status word's condition codes, the six
 //! exception masks and the deferred `#MF` they produce, `FXCH` and the stack
@@ -77,7 +77,7 @@
 //!
 //! **SSE and SSE2** ([`fpu`] again): sixteen `XMM` registers, `MXCSR` with its
 //! rounding, flush-to-zero and denormals-are-zero bits mapped onto
-//! [`crate::float::Env`], the scalar and packed single- and double-precision
+//! [`rsemu_float::Env`], the scalar and packed single- and double-precision
 //! arithmetic, the compares that write `EFLAGS` and the ones that write a
 //! lane mask, the conversions, the shuffles, SSE2's whole packed-**integer**
 //! half — the adds and subtracts at four widths with and without saturation,
@@ -138,7 +138,7 @@
 //! ([`prot::mtrr`]), and
 //! `IA32_APIC_BASE` — which is the one whose *state* is not in the processor at
 //! all, and reaches this core's own interrupt controller through
-//! [`crate::core::wire::LocalController`]. An address this
+//! [`rsemu_core::wire::LocalController`]. An address this
 //! core does not implement raises `#GP(0)`; a guest that read a plausible zero
 //! instead would conclude a feature was present and disabled, and misbehave a
 //! long way from the cause.
@@ -177,7 +177,7 @@
 //! - **The x87 transcendentals are correctly rounded, not reproduced.**
 //!   `F2XM1`, `FYL2X`, `FYL2XP1`, `FPTAN`, `FPATAN`, `FSIN`, `FCOS` and
 //!   `FSINCOS` return the exact result rounded once
-//!   ([`crate::float::elementary`]), which is inside the architectural bound
+//!   ([`rsemu_float::elementary`]), which is inside the architectural bound
 //!   on every part but is not any one part's low bits — and for a huge
 //!   argument near a multiple of `pi` it is the true sine, where silicon
 //!   reduces against a 66-bit `pi`.
@@ -252,7 +252,7 @@
 //!   uses, `lock addl $0, -4(%rsp)` being what an x86-64 Linux emits for it.
 //!
 //!   Where the line is drawn and why is
-//!   [`core::space::BusLock`]'s "What it does not
+//!   [`rsemu_core::space::BusLock`]'s "What it does not
 //!   make atomic"; the short form is that closing the plain-store half means
 //!   every store in the machine taking that lock, and a plain store racing a
 //!   locked read-modify-write is already a data race in the guest's own terms.
@@ -288,7 +288,7 @@
 //!   lockable list plus the destination-must-be-memory rule, on a core that
 //!   also has to be an 8086, where `#UD` does not exist at all.
 //!
-//! [`AddressSpace::bus_lock`]: crate::core::space::AddressSpace::bus_lock
+//! [`AddressSpace::bus_lock`]: rsemu_core::space::AddressSpace::bus_lock
 //! - **The accessed bit** is set when a selector is loaded by `MOV Sreg` or by
 //!   a far transfer to a code segment, but not by the segment loads a gate,
 //!   an `IRET` or a task switch performs. Hardware sets it in all of them.
@@ -384,36 +384,6 @@ extern crate alloc;
 /// Package version of this crate, for recording the build alongside a snapshot.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-// Path-preserving imports (rsemu docs/split/design.md §1.1). The code here
-// moved out of the rsemu monolith and still names `crate::core::…`,
-// `crate::dev::…` and so on; these resolve those paths to the crates that
-// hold them now. Transitional: the paths can be rewritten to the direct form
-// at leisure.
-#[allow(unused_imports)]
-use rsemu_core as core;
-#[allow(unused_imports)]
-use rsemu_core::host;
-#[allow(unused_imports)]
-use rsemu_core::machine;
-#[cfg(feature = "rsemu-float")]
-#[allow(unused_imports)]
-use rsemu_float as float;
-#[cfg(feature = "rsemu-ir")]
-#[allow(unused_imports)]
-use rsemu_ir as ir;
-#[cfg(feature = "rsemu-jit")]
-#[allow(unused_imports)]
-use rsemu_jit as jit;
-#[allow(unused_imports)]
-pub(crate) mod cpu {
-    pub(crate) use crate as x86;
-}
-#[allow(unused_imports)]
-pub(crate) mod dev {
-    pub(crate) use rsemu_core::dev::*;
-    pub(crate) use rsemu_core::dt::fdt;
-}
-
 mod avx;
 mod bmi;
 pub mod disasm;
@@ -475,19 +445,19 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use crate::core::device::{
+use rsemu_core::device::{
     DebugTranslation, Device, DeviceClass, Initiator, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
-use crate::core::error::{Error, Result};
-use crate::core::exec::{Exit, ExitMask, ExitReason, ExitingCore, Run};
-use crate::core::props::{Props, ValueKind, check_enum};
-use crate::core::registry::Registry;
-use crate::core::sched::{Budget, Consumed, TickCursor};
-use crate::core::space::{AddressSpace, MemAttrs, RequesterId};
-use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{self, AtomicBool, AtomicU32, LockRank, Ordering};
-use crate::core::value::Width;
-use crate::core::wire::{
+use rsemu_core::error::{Error, Result};
+use rsemu_core::exec::{Exit, ExitMask, ExitReason, ExitingCore, Run};
+use rsemu_core::props::{Props, ValueKind, check_enum};
+use rsemu_core::registry::Registry;
+use rsemu_core::sched::{Budget, Consumed, TickCursor};
+use rsemu_core::space::{AddressSpace, MemAttrs, RequesterId};
+use rsemu_core::state::{ChunkReader, ChunkWriter, Sink, Source};
+use rsemu_core::sync::{self, AtomicBool, AtomicU32, LockRank, Ordering};
+use rsemu_core::value::Width;
+use rsemu_core::wire::{
     FanIn, IntAck, IntAckCycle, IntAckHandlers, IntAckResponse, Level, LocalController, Notice,
     Resolve, WireId, WireSink,
 };
@@ -2512,7 +2482,7 @@ pub(crate) struct Lines {
     /// construction, and survives a reset and a restore: it is a count of what
     /// the run did, not part of the machine. [`Lines::snapshot`] and
     /// [`Lines::restore`] name their fields and leave it alone.
-    exceptions: crate::core::trace::Exceptions,
+    exceptions: rsemu_core::trace::Exceptions,
 }
 
 /// [`Lines::startup`] when no Start-Up is waiting. Not a page: a Start-Up's
@@ -2538,7 +2508,7 @@ impl Default for Lines {
             has_intc: AtomicBool::new(false),
             intc_notice: Arc::new(Notice::new()),
             intc_watched: AtomicBool::new(false),
-            exceptions: crate::core::trace::Exceptions::new(Lines::EVENT_CODES),
+            exceptions: rsemu_core::trace::Exceptions::new(Lines::EVENT_CODES),
         }
     }
 }
@@ -2582,7 +2552,7 @@ impl Lines {
     /// Vol 3A §6.3.1's Table 6-1 ("Protected-Mode Exceptions and
     /// Interrupts"), spelled out in lower case; everything else is named by
     /// its range and its vector in hex, the way x86 vectors are written.
-    fn event_report(&self) -> Vec<crate::core::trace::ExceptionCount> {
+    fn event_report(&self) -> Vec<rsemu_core::trace::ExceptionCount> {
         self.exceptions.report(|code| {
             let vector = code & 0xff;
             if code == Lines::NMI_CODE {
@@ -3083,7 +3053,7 @@ pub struct X86 {
     ///
     /// Separate from [`Config::requester`] because a machine file names no
     /// requester: the machine layer allocates one per initiator and hands it
-    /// over in [`Instance::bind`](crate::machine::Instance::bind), which is
+    /// over in [`Instance::bind`](rsemu_core::machine::Instance::bind), which is
     /// after `new` (§4.4).
     requester: AtomicU32,
     /// The name of the address space `IN` and `OUT` reach, from the `iospace`
@@ -3391,7 +3361,7 @@ impl X86 {
     /// [`I8086_CLASS`]'s constructor calls this, so an instance a machine file
     /// declared as `cpu.i8086` reports that class rather than `cpu.x86` — which
     /// the realizer checks, and which a snapshot chunk carries. Public because
-    /// anything assembling its own [`Bindings`](crate::machine::Bindings) has
+    /// anything assembling its own [`Bindings`](rsemu_core::machine::Bindings) has
     /// to be able to build the same thing the catalog does.
     #[must_use]
     pub fn as_i8086(mut self) -> X86 {
@@ -4649,7 +4619,7 @@ impl X86 {
     /// Called once, by the machine layer, for every runnable device. The
     /// exit flag the cursor also carries is not consulted: a stop reaches
     /// this core at the end of its budget, which is legitimate
-    /// ([`SafePoint`](crate::core::sched::SafePoint)) and unchanged.
+    /// ([`SafePoint`](rsemu_core::sched::SafePoint)) and unchanged.
     pub fn attach_cursor(&self, cursor: &TickCursor) {
         // This core ends a budget at an event a device takes on while it runs
         // (`run_budget`, `Exec::settle`), so the scheduler builds it the means
@@ -5114,14 +5084,14 @@ pub static I8086_CLASS: DeviceClass = DeviceClass {
 };
 
 /// Register the x86 core with a
-/// [`Catalog`](crate::machine::Catalog), under the family key `cpu-x86`: its
+/// [`Catalog`](rsemu_core::machine::Catalog), under the family key `cpu-x86`: its
 /// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
 /// §2.1). A second call is a no-op.
 ///
 /// # Errors
 ///
 /// If another family already claimed one of the classes or migration steps.
-pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+pub fn register(c: &mut rsemu_core::machine::Catalog) -> rsemu_core::Result<()> {
     c.versioned_family("cpu-x86", crate::VERSION, |c| {
         #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
         c.add_trace_hook(trace::HOOK);
@@ -5172,7 +5142,7 @@ pub fn register_classes(reg: &mut Registry) -> Result<()> {
 /// # Errors
 ///
 /// If a step is already registered for this class.
-pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+pub fn migrations(migrations: &mut rsemu_core::state::Migrations) -> Result<()> {
     migrations.register(CLASS.name, 8, |r, out| {
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
@@ -5200,7 +5170,7 @@ impl Device for X86 {
         self.class
     }
 
-    fn exceptions(&self) -> Option<Vec<crate::core::trace::ExceptionCount>> {
+    fn exceptions(&self) -> Option<Vec<rsemu_core::trace::ExceptionCount>> {
         Some(self.lines.event_report())
     }
 
@@ -5225,7 +5195,7 @@ impl Device for X86 {
         // The one thing only realize knows is this core's path, which is what
         // makes its `RDRAND` stream its own rather than every sibling's
         // (`core::rand`'s contract, point 3).
-        let seed = crate::core::rand::derive_seed(self.seed, ctx.path());
+        let seed = rsemu_core::rand::derive_seed(self.seed, ctx.path());
         self.session.lock().state.seed_random(seed, 0);
         Ok(())
     }
@@ -5672,7 +5642,7 @@ impl Device for X86 {
         for reg in &mut state.x87.regs[..8] {
             let sig = r.read_u64()?;
             let sign_exp = r.read_u16()?;
-            *reg = crate::float::x87::F80::new(sign_exp, sig);
+            *reg = rsemu_float::x87::F80::new(sign_exp, sig);
         }
         state.x87.control = r.read_u16()?;
         state.x87.status = r.read_u16()?;
@@ -5791,8 +5761,8 @@ impl Initiator for X86 {
 /// a workaround: a machine with two x86 cores sharing one port space and
 /// separate memory is a real configuration, and naming the second space keeps
 /// it expressible.
-impl crate::machine::Instance for X86 {
-    fn bind(&self, ctx: &crate::machine::BindCtx<'_>) -> Result<()> {
+impl rsemu_core::machine::Instance for X86 {
+    fn bind(&self, ctx: &rsemu_core::machine::BindCtx<'_>) -> Result<()> {
         let memory = ctx.space().ok_or_else(|| Error::Config {
             at: ctx.path().to_string(),
             message: String::from("an x86 needs an address space to fetch from (`space = mem`)"),
@@ -5820,7 +5790,7 @@ impl crate::machine::Instance for X86 {
 /// # Errors
 ///
 /// If either class name is already bound.
-pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
+pub fn bind(bindings: &mut rsemu_core::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS.name, |props| {
         Ok(Arc::new(X86::from_props_defaulting(
             props,
@@ -5836,7 +5806,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 
 /// What the validator should know about both class names.
 #[must_use]
-pub fn schemas() -> Vec<crate::machine::validate::ClassSchema> {
+pub fn schemas() -> Vec<rsemu_core::machine::validate::ClassSchema> {
     alloc::vec![schema_for(CLASS.name), schema_for(I8086_CLASS.name)]
 }
 
@@ -5849,8 +5819,8 @@ pub fn schemas() -> Vec<crate::machine::validate::ClassSchema> {
 /// knew about four properties, so `long = true` in a machine file was rejected
 /// with "unknown property" before the core ever saw it — the lattice was
 /// implemented and unreachable. One list cannot disagree with itself.
-fn schema_for(name: &'static str) -> crate::machine::validate::ClassSchema {
-    use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
+fn schema_for(name: &'static str) -> rsemu_core::machine::validate::ClassSchema {
+    use rsemu_core::machine::validate::{ClassSchema, PortDir, PropSchema};
     let mut schema = ClassSchema::new(name);
     for spec in CLASS.properties {
         let prop = PropSchema::new(spec.name, spec.kind);
@@ -5912,7 +5882,7 @@ enum Input {
 /// and the chipset's fast port, and either releasing must not drop a line the
 /// other is holding.
 ///
-/// [`Wire`]: crate::core::wire::Wire
+/// [`Wire`]: rsemu_core::wire::Wire
 #[derive(Debug)]
 pub struct InputPin {
     lines: Arc<Lines>,
@@ -5971,7 +5941,7 @@ impl WireSink for InputPin {
 /// wire-ORed from the parity checker and the coprocessor, so this keeps a
 /// [`FanIn`].
 ///
-/// [`Wire`]: crate::core::wire::Wire
+/// [`Wire`]: rsemu_core::wire::Wire
 #[derive(Debug)]
 pub struct InterruptPin {
     lines: Arc<Lines>,

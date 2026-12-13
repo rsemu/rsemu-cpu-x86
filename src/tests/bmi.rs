@@ -8,7 +8,7 @@
 
 use super::long_mode::{cpuid64, faults64, run64_on};
 use super::*;
-use crate::cpu::x86::prot::cr0;
+use crate::prot::cr0;
 
 /// Where a fault handler sits, and `RIP` once its `hlt` has retired.
 const HANDLER: u64 = 0x3800;

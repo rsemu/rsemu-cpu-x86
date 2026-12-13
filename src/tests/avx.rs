@@ -8,8 +8,8 @@
 //! 18 /r` and so on), so each test names the instruction it means.
 
 use super::*;
-use crate::cpu::x86::fpu::mxcsr;
-use crate::cpu::x86::prot::{cr4, xcr0};
+use crate::fpu::mxcsr;
+use crate::prot::{cr4, xcr0};
 
 /// Scratch memory, thirty-two-byte aligned.
 pub(super) const DATA: u64 = 0xb000;

@@ -4,11 +4,11 @@
 
 use alloc::format;
 
-use crate::core::error::Result;
-use crate::core::hosts::HostObjects;
-use crate::core::trace::Table;
-use crate::core::trace::cpu::{TraceHook, capture, captured, emit, kebab, label, paths_of};
-use crate::machine::{BuildOptions, Machine};
+use rsemu_core::error::Result;
+use rsemu_core::hosts::HostObjects;
+use rsemu_core::machine::{BuildOptions, Machine};
+use rsemu_core::trace::Table;
+use rsemu_core::trace::cpu::{TraceHook, capture, captured, emit, kebab, label, paths_of};
 
 use super::{CLASS, Variant, X86};
 

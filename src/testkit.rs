@@ -15,7 +15,7 @@
 
 use alloc::sync::Arc;
 
-use crate::core::space::{AddressSpace, RamStore, Region};
+use rsemu_core::space::{AddressSpace, RamStore, Region};
 
 use super::isa;
 use super::prot::{SegReg, Sys, ar, cr0};
@@ -48,7 +48,7 @@ pub mod at {
 
 /// Access-rights words for the descriptors these tests build.
 pub mod rights {
-    use crate::cpu::x86::prot::ar;
+    use crate::prot::ar;
     /// An executable, readable 32-bit code segment at privilege 0.
     pub const CODE32: u32 = ar::PRESENT | ar::S | ar::CODE | ar::RW | ar::DB;
     /// A writable 32-bit data segment at privilege 0.

@@ -5815,7 +5815,7 @@ pub static X87_MEM: [[Insn; 8]; 8] = [
 /// halves). The transcendental functions — `F2XM1`, `FYL2X`, `FYL2XP1`,
 /// `FPTAN`, `FPATAN`, `FSIN`, `FCOS`, `FSINCOS` — are here, and are
 /// correctly rounded rather than approximated; see
-/// [`crate::float::elementary`] for how.
+/// [`rsemu_float::elementary`] for how.
 pub static X87_REG: [[Insn; 64]; 8] = [
     // D8: ST(0) is the destination throughout.
     x87map! { 64;

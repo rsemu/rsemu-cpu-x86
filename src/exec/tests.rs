@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 
 use super::*;
-use crate::core::space::{RamStore, Region};
+use rsemu_core::space::{RamStore, Region};
 
 /// [`Decoded::window`] reads aligned words and shifts; the bytes it
 /// returns have to be the bytes a fetch reads one at a time, at every

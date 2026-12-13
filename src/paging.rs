@@ -71,7 +71,7 @@
 //! chapter 5, which describes the four-level walk AMD designed and is clearer
 //! about which fields are ignored at which level.
 //!
-//! [`AddressSpace`]: crate::core::space::AddressSpace
+//! [`AddressSpace`]: rsemu_core::space::AddressSpace
 
 /// The bits of a page-table entry, at every level and in every mode.
 ///
@@ -374,7 +374,7 @@ pub struct Tlb {
     /// The host half of the same answers, for a code generator that inlines a
     /// load. See [`Tlb::attach_shadow`].
     #[cfg(feature = "jit")]
-    shadow: Option<alloc::boxed::Box<crate::jit::Tlb>>,
+    shadow: Option<alloc::boxed::Box<rsemu_jit::Tlb>>,
 }
 
 /// A clone carries the translations and **not** the shadow.
@@ -413,7 +413,7 @@ impl Tlb {
         }
     }
 
-    /// Give this buffer a [`jit::Tlb`](crate::jit::Tlb) shadow over `space`.
+    /// Give this buffer a [`jit::Tlb`](rsemu_jit::Tlb) shadow over `space`.
     ///
     /// # What the shadow is
     ///
@@ -449,11 +449,11 @@ impl Tlb {
     ///   already refuses paged code on those parts for its own reason, so
     ///   nothing is lost that was reachable.
     #[cfg(feature = "jit")]
-    pub fn attach_shadow(&mut self, space: alloc::sync::Arc<crate::core::space::AddressSpace>) {
+    pub fn attach_shadow(&mut self, space: alloc::sync::Arc<rsemu_core::space::AddressSpace>) {
         if !matches!(self.buffers, Buffers::Split) {
             return;
         }
-        let shadow = crate::jit::Tlb::with_entries(space, DTLB_ENTRIES as u64);
+        let shadow = rsemu_jit::Tlb::with_entries(space, DTLB_ENTRIES as u64);
         debug_assert_eq!(
             shadow.entries(),
             DTLB_ENTRIES as u64,
@@ -465,7 +465,7 @@ impl Tlb {
     /// The shadow, if one was attached.
     #[cfg(feature = "jit")]
     #[inline]
-    pub fn shadow_mut(&mut self) -> Option<&mut crate::jit::Tlb> {
+    pub fn shadow_mut(&mut self) -> Option<&mut rsemu_jit::Tlb> {
         self.shadow.as_deref_mut()
     }
 
@@ -557,7 +557,7 @@ impl Tlb {
         // from a generation the table is no longer filling under.
         #[cfg(feature = "jit")]
         if let Some(shadow) = self.shadow.as_mut() {
-            shadow.sync(crate::jit::Epoch {
+            shadow.sync(rsemu_jit::Epoch {
                 topology: generation,
                 translation: 0,
             });
@@ -951,9 +951,9 @@ const fn large_allowed(t: Tables, level: u8) -> bool {
 }
 
 use super::exec::{Ex, Exec, Fault, VEC_PF};
-use crate::core::device::DebugTranslation;
-use crate::core::space::{AddressSpace, MemAttrs};
-use crate::core::value::Width;
+use rsemu_core::device::DebugTranslation;
+use rsemu_core::space::{AddressSpace, MemAttrs};
+use rsemu_core::value::Width;
 
 impl Exec<'_> {
     /// Turn a linear address into a physical one.
@@ -1096,7 +1096,7 @@ impl Exec<'_> {
         if access.fetch || self.lines.a20_mask() != u32::MAX {
             return;
         }
-        let ctx = crate::jit::Context {
+        let ctx = rsemu_jit::Context {
             level: if access.user { 3 } else { 0 },
             translating: true,
         };
@@ -1104,9 +1104,9 @@ impl Exec<'_> {
             return;
         };
         let kind = if access.write {
-            crate::ir::AccessKind::Store
+            rsemu_ir::AccessKind::Store
         } else {
-            crate::ir::AccessKind::Load
+            rsemu_ir::AccessKind::Load
         };
         if walked {
             shadow.fill(kind, linear, phys, ctx);
@@ -1116,7 +1116,7 @@ impl Exec<'_> {
             // the flat view every time a store page and a load page shared an
             // index, which is a per-access cost where a walk is a per-page one.
             if access.write {
-                shadow.fill(crate::ir::AccessKind::Load, linear, phys, ctx);
+                shadow.fill(rsemu_ir::AccessKind::Load, linear, phys, ctx);
             }
         } else if !shadow.caches(kind, linear, ctx) {
             shadow.fill(kind, linear, phys, ctx);
@@ -1136,13 +1136,13 @@ impl Exec<'_> {
     /// * **no shadow**, which is every part with [`Buffers::Unified`] and every
     ///   build with no translation runtime.
     ///
-    /// [`FastMem`]: crate::jit::FastMem
+    /// [`FastMem`]: rsemu_jit::FastMem
     #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
-    pub(super) fn mem_plan(&mut self, kind: crate::ir::AccessKind) -> Option<crate::jit::MemPlan> {
+    pub(super) fn mem_plan(&mut self, kind: rsemu_ir::AccessKind) -> Option<rsemu_jit::MemPlan> {
         if !self.state.sys.paging() || self.lines.a20_mask() != u32::MAX {
             return None;
         }
-        let ctx = crate::jit::Context {
+        let ctx = rsemu_jit::Context {
             level: if self.cpl() == 3 { 3 } else { 0 },
             translating: true,
         };

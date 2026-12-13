@@ -1,6 +1,6 @@
 //! The x87 floating-point unit and the SSE register file, as *state*.
 //!
-//! The arithmetic itself lives in [`crate::float`] and nothing here duplicates
+//! The arithmetic itself lives in [`rsemu_float`] and nothing here duplicates
 //! it: this module holds the registers, the control and status words, the tag
 //! word, `MXCSR`, and the rules that turn a set of [`Flags`] into the
 //! processor's visible reaction. Splitting it that way is what keeps the
@@ -50,8 +50,8 @@
 //! `CR4.OSFXSR` and table 9-1 for the reset values. No copyleft emulator or
 //! soft-float library was consulted (`CLAUDE.md`, provenance).
 
-use crate::float::x87::{F80, Precision};
-use crate::float::{Env, Flags, Round};
+use rsemu_float::x87::{F80, Precision};
+use rsemu_float::{Env, Flags, Round};
 
 // ---------------------------------------------------------------------------
 // The control word
@@ -72,7 +72,7 @@ pub mod cw {
     /// Precision (inexact) mask.
     pub const PM: u16 = 1 << 5;
     /// Every exception mask, in the same bit order
-    /// [`Flags::to_x87_status`](crate::float::Flags::to_x87_status) uses —
+    /// [`Flags::to_x87_status`](rsemu_float::Flags::to_x87_status) uses —
     /// which is the whole reason the two can be compared directly.
     pub const MASKS: u16 = IM | DM | ZM | OM | UM | PM;
     /// Precision control, bits 9-8.
@@ -133,7 +133,7 @@ pub mod sw {
     pub const B: u16 = 1 << 15;
 
     /// The six exception bits, in
-    /// [`Flags::to_x87_status`](crate::float::Flags::to_x87_status)'s order.
+    /// [`Flags::to_x87_status`](rsemu_float::Flags::to_x87_status)'s order.
     pub const EXCEPTIONS: u16 = IE | DE | ZE | OE | UE | PE;
     /// The four condition codes.
     pub const CONDITION: u16 = C0 | C1 | C2 | C3;
@@ -187,7 +187,7 @@ impl Tag {
     /// anything having to say so.
     ///
     /// Read off the **encoding** rather than through
-    /// [`float::x87::classify`](crate::float::x87::classify), because the two
+    /// [`float::x87::classify`](rsemu_float::x87::classify), because the two
     /// answer different questions. `Special` is §8.1.7's "invalid, infinity
     /// **or denormal**", so a subnormal is `Special` even though it is an
     /// ordinary IEEE value; and a *pseudo*-denormal is `Special` too, even
@@ -620,7 +620,7 @@ pub mod mxcsr {
     pub const FTZ: u32 = 1 << 15;
 
     /// The six sticky flags, in
-    /// [`Flags::to_mxcsr`](crate::float::Flags::to_mxcsr)'s order.
+    /// [`Flags::to_mxcsr`](rsemu_float::Flags::to_mxcsr)'s order.
     pub const EXCEPTIONS: u32 = IE | DE | ZE | OE | UE | PE;
     /// The six masks.
     pub const MASKS: u32 = IM | DM | ZM | OM | UM | PM;

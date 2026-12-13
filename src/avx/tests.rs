@@ -1,5 +1,5 @@
 use super::*;
-use crate::cpu::x86::isa::{self, Grp, Insn};
+use crate::isa::{self, Grp, Insn};
 
 /// Every row with a VEX form, from every table that has one — the
 /// group members rather than the group's primary row, which only says
@@ -141,7 +141,7 @@ fn every_vex_row_reaches_an_executor() {
 
 #[test]
 fn fma_form_matches_every_mnemonic() {
-    use crate::cpu::x86::fpexec::{Subtract, fma_form};
+    use crate::fpexec::{Subtract, fma_form};
     // The position arithmetic in `fma_form` against the names it decodes.
     let mut seen = 0;
     for &op in Op::ALL {

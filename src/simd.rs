@@ -9,8 +9,8 @@
 //!
 //! # Where the arithmetic comes from
 //!
-//! The floating-point lanes go through [`crate::float`] with `MXCSR` mapped
-//! onto its [`Env`](crate::float::Env), exactly as SSE's own do — no host
+//! The floating-point lanes go through [`rsemu_float`] with `MXCSR` mapped
+//! onto its [`Env`](rsemu_float::Env), exactly as SSE's own do — no host
 //! float is involved — and an unmasked exception leaves the destination
 //! untouched, through the same [`Exec::sse_raise`]. The lane kernels are free
 //! functions, so the tests at the bottom can check them without a machine.
@@ -21,7 +21,7 @@
 //! section, and appendix A's opcode maps. No copyleft emulator was consulted
 //! (`CLAUDE.md`, provenance).
 
-use crate::float::{B32, B64, Env, Flags, InputSubnormal, Round, binary};
+use rsemu_float::{B32, B64, Env, Flags, InputSubnormal, Round, binary};
 
 use super::exec::{Ex, Exec, Fault, VEC_UD};
 use super::flags;

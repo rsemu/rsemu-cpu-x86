@@ -187,7 +187,7 @@ fn the_upper_eight_registers_are_reachable_and_compared() {
 /// A 64-bit `MUL`, whose product does not fit in one temporary.
 ///
 /// The instruction [`lift`]'s "What the IR could not say" named as the one
-/// that would reach [`Opcode::MULU2`](crate::ir::Opcode::MULU2), and the
+/// that would reach [`Opcode::MULU2`](rsemu_ir::Opcode::MULU2), and the
 /// reason it stayed unexercised for three rounds.
 #[test]
 fn a_sixty_four_bit_multiply_agrees_in_both_halves() {

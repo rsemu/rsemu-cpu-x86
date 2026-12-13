@@ -9,10 +9,10 @@
 //!
 //! This module is the first half. `engine = "jit"` on a `cpu.x86` object
 //! reaches [`advance`], `engine = "jit-host"` attaches
-//! [`jit::x86`](crate::jit::x86) under it, and `pc64`, `q35-linux`, `q35` and
+//! [`jit::x86`](rsemu_jit::x86) under it, and `pc64`, `q35-linux`, `q35` and
 //! `pc-at` all boot on either.
 //!
-//! [`jit`]: crate::jit
+//! [`jit`]: rsemu_jit
 //!
 //! It is `cpu::riscv::engine`'s shape, deliberately, because the claim both
 //! files exist to keep is the same one — *a cache hit, a cache miss, an
@@ -345,12 +345,12 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 
-use crate::core::error::{BusError, Result};
-use crate::core::exec::{Exit, ExitReason};
-use crate::core::space::{AddressSpace, MemAttrs, MemResult};
-use crate::core::value::Width;
-use crate::ir::{InsnStart, IrHost, MemOp, RegSlot, Stretch, verify};
-use crate::jit::{
+use rsemu_core::error::{BusError, Result};
+use rsemu_core::exec::{Exit, ExitReason};
+use rsemu_core::space::{AddressSpace, MemAttrs, MemResult};
+use rsemu_core::value::Width;
+use rsemu_ir::{InsnStart, IrHost, MemOp, RegSlot, Stretch, verify};
+use rsemu_jit::{
     BlockCache, DirtyPages, Dispatcher, Entry, Epoch, FastMem, Frontend, PAGE_MASK, Stop, StoreLog,
     Translation,
 };
@@ -433,7 +433,7 @@ const SMC: Smc = Smc::HostGuard;
 /// `X86::run_budget`.
 ///
 /// x86 has no safe-point flag to delay: `X86` never held an
-/// [`ExitFlag`](crate::core::sched::ExitFlag) and `Device::run` still stops
+/// [`ExitFlag`](rsemu_core::sched::ExitFlag) and `Device::run` still stops
 /// only at the end of its budget, so unlike on the RISC-V core this bound
 /// costs nothing that was previously bounded more tightly.
 const CHAIN: usize = 16;
@@ -564,7 +564,7 @@ impl Jit {
             )
         ))]
         let disp = match host_code
-            .then(|| crate::jit::host::Engine::with_capacity(CODE_BUFFER))
+            .then(|| rsemu_jit::host::Engine::with_capacity(CODE_BUFFER))
             .flatten()
         {
             Some(engine) => disp.with_backend(engine),
@@ -657,7 +657,7 @@ impl Jit {
         {
             self.disp
                 .backend()
-                .map(crate::jit::host::Engine::stats)
+                .map(rsemu_jit::host::Engine::stats)
                 .map_or((0, 0), |s| (s.fast_loads, s.fast_stores))
         }
         #[cfg(not(any(
@@ -888,7 +888,7 @@ enum Admit {
 ///
 /// What can be read from in here is what the interpreter's own run reads
 /// between two instructions: `Lines::intc_wants_poll`, the controller's
-/// [`Notice`](crate::core::wire::Notice). Up, it says the answer may have
+/// [`Notice`](rsemu_core::wire::Notice). Up, it says the answer may have
 /// moved; the block hands back at its next guest instruction boundary, or is
 /// not admitted, and the next `X86::advance` asks before anything else runs.
 /// A controller that made no promise always wants asking, so its core is
@@ -1569,7 +1569,7 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
                 addr
             };
             if at < run.0 || at >= run.1 {
-                match crate::jit::executable_run(space, at) {
+                match rsemu_jit::executable_run(space, at) {
                     Some(r) if at >= r.0 && at < r.1 => run = r,
                     _ => {
                         refused = true;
@@ -2120,19 +2120,19 @@ impl StoreLog for Host<'_, '_> {
 ///   translations land in a thirty-two-slot array a sixty-four-slot shadow
 ///   cannot index in lockstep with.
 impl FastMem for Host<'_, '_> {
-    fn load_plan(&mut self) -> Option<crate::jit::MemPlan> {
-        self.exec.mem_plan(crate::ir::AccessKind::Load)
+    fn load_plan(&mut self) -> Option<rsemu_jit::MemPlan> {
+        self.exec.mem_plan(rsemu_ir::AccessKind::Load)
     }
 
-    fn store_plan(&mut self) -> Option<crate::jit::MemPlan> {
-        self.exec.mem_plan(crate::ir::AccessKind::Store)
+    fn store_plan(&mut self) -> Option<rsemu_jit::MemPlan> {
+        self.exec.mem_plan(rsemu_ir::AccessKind::Store)
     }
 
     /// The slot array, which is all [`IrHost::read_slot`] reads — [`OPEN_BUS`]
     /// included, whose *write* is the one that goes elsewhere. A pure index
     /// into it, whatever has been charged or announced.
-    fn slot_plan(&mut self) -> Option<crate::jit::SlotPlan> {
-        Some(crate::jit::SlotPlan {
+    fn slot_plan(&mut self) -> Option<rsemu_jit::SlotPlan> {
+        Some(rsemu_jit::SlotPlan {
             base: self.slots.as_ptr(),
         })
     }

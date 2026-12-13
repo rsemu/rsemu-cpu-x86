@@ -37,10 +37,10 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::space::{
+use rsemu_core::space::{
     AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, RamStore, Region,
 };
-use crate::core::sync::{self, LockRank};
+use rsemu_core::sync::{self, LockRank};
 
 use super::{Config, Variant, X86};
 

@@ -74,7 +74,7 @@
 //! same instructions from the other vendor's side. No copyleft emulator was
 //! consulted (`CLAUDE.md`, provenance).
 
-use crate::float::{B16, B32, Env, Flags, Round, binary};
+use rsemu_float::{B16, B32, Env, Flags, Round, binary};
 
 use super::exec::{Ex, Exec, Fault, VEC_NM, VEC_UD};
 use super::fpexec::{

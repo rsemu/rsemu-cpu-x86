@@ -10,9 +10,9 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::{DebugTranslation, Deferred, Device, RealizeCtx, ResetKind};
-use crate::core::space::{AddressSpace, RamStore, Region, RequesterId};
-use crate::core::state::{ChunkReader, MachineShape, StateWriter};
+use rsemu_core::device::{DebugTranslation, Deferred, Device, RealizeCtx, ResetKind};
+use rsemu_core::space::{AddressSpace, RamStore, Region, RequesterId};
+use rsemu_core::state::{ChunkReader, MachineShape, StateWriter};
 
 use super::isa::{Arg, Class, Grp, Op, decode, resolve};
 use super::{Config, Features, Interrupt, Reg, Regs, Variant, X86, flags, linear};
@@ -271,7 +271,7 @@ fn exc_rows(cpu: &X86) -> Vec<(alloc::string::String, bool, u64)> {
 /// the x87 error, and the timer on vector 8 is not a double fault.
 #[test]
 fn every_event_delivered_is_counted_once_for_the_exc_channel() {
-    let _exc = crate::core::trace::counting_exceptions();
+    let _exc = rsemu_core::trace::counting_exceptions();
     let m = machine();
     // int 0x10 ; int3 ; div al (AL = 0) ; nop ; nop
     m.load(0x0000, 0x0100, &[0xcd, 0x10, 0xcc, 0xf6, 0xf0, 0x90, 0x90]);
@@ -324,7 +324,7 @@ fn every_event_delivered_is_counted_once_for_the_exc_channel() {
 /// `INT n` past a 386's real-mode `IDTR` limit is one `#GP` and no `INT n`.
 #[test]
 fn an_event_whose_delivery_faults_counts_as_the_fault_it_became() {
-    let _exc = crate::core::trace::counting_exceptions();
+    let _exc = rsemu_core::trace::counting_exceptions();
     let pc = pc386();
     pc.start_real(0, 0x1000);
     // Sixteen vectors' worth of table: 0x20 is past it, 13 is inside.
@@ -746,7 +746,7 @@ fn a_shift_by_zero_still_writes_its_operand_back() {
 /// state it leaves.
 #[derive(Debug, Default)]
 struct BusLog {
-    cells: crate::core::sync::Mutex<BusLogState>,
+    cells: rsemu_core::sync::Mutex<BusLogState>,
 }
 
 /// The watched region's contents, and `(offset, is_write)` for every access.
@@ -765,13 +765,13 @@ impl BusLog {
     }
 }
 
-impl crate::core::space::MemOps for BusLog {
+impl rsemu_core::space::MemOps for BusLog {
     fn read(
         &self,
         offset: u64,
         dst: &mut [u8],
-        attrs: crate::core::space::MemAttrs,
-    ) -> crate::core::space::MemResult {
+        attrs: rsemu_core::space::MemAttrs,
+    ) -> rsemu_core::space::MemResult {
         let mut m = self.cells.lock();
         m.0.resize(0x10, 0);
         for (i, slot) in dst.iter_mut().enumerate() {
@@ -788,8 +788,8 @@ impl crate::core::space::MemOps for BusLog {
         &self,
         offset: u64,
         src: &[u8],
-        attrs: crate::core::space::MemAttrs,
-    ) -> crate::core::space::MemResult {
+        attrs: rsemu_core::space::MemAttrs,
+    ) -> rsemu_core::space::MemResult {
         let mut m = self.cells.lock();
         m.0.resize(0x10, 0);
         for (i, byte) in src.iter().enumerate() {
@@ -802,8 +802,8 @@ impl crate::core::space::MemOps for BusLog {
         Ok(())
     }
 
-    fn constraints(&self) -> crate::core::space::AccessConstraints {
-        crate::core::space::AccessConstraints::ANY
+    fn constraints(&self) -> rsemu_core::space::AccessConstraints {
+        rsemu_core::space::AccessConstraints::ANY
     }
 }
 
@@ -1020,26 +1020,26 @@ fn realize_does_nothing_outward_because_the_space_has_not_arrived_yet() {
     // `binding_a_core_with_no_address_space_is_a_machine_error` covers it.
     let cpu = X86::new(Config::default());
     let mut deferred = Deferred::new();
-    let ctx_hosts = crate::core::HostObjects::new();
+    let ctx_hosts = rsemu_core::HostObjects::new();
     let mut ctx = RealizeCtx::new("/cpu0", RequesterId::ANONYMOUS, &mut deferred, &ctx_hosts);
     assert!(cpu.realize(&mut ctx).is_ok());
 }
 
 /// A `BuildOptions` that knows about this core and the built-in classes, and
 /// nothing else.
-fn options_with_the_core() -> (crate::core::Registry, crate::machine::BuildOptions) {
-    let mut options = crate::machine::BuildOptions::new();
+fn options_with_the_core() -> (rsemu_core::Registry, rsemu_core::machine::BuildOptions) {
+    let mut options = rsemu_core::machine::BuildOptions::new();
     for schema in super::schemas() {
         options.classes.insert(schema);
     }
-    for schema in crate::machine::builtin::schemas() {
+    for schema in rsemu_core::machine::builtin::schemas() {
         options.classes.insert(schema);
     }
     super::bind(&mut options.bindings).expect("nothing else claims these names");
-    crate::machine::builtin::bind(&mut options.bindings).expect("ram and rom");
+    rsemu_core::machine::builtin::bind(&mut options.bindings).expect("ram and rom");
 
-    let mut registry = crate::core::Registry::new();
-    crate::machine::builtin::register(&mut registry).expect("ram and rom");
+    let mut registry = rsemu_core::Registry::new();
+    rsemu_core::machine::builtin::register(&mut registry).expect("ram and rom");
     super::register_classes(&mut registry).expect("nothing else claims these names");
     (registry, options)
 }
@@ -1052,7 +1052,7 @@ fn binding_a_core_with_no_address_space_is_a_machine_error() {
     let text = "machine \"m\" {\n  osc x = 1000000 Hz\n  space mem { width = 32 }\n  \
                 object dram \"ram\" { size = 4K }\n  object cpu \"cpu.x86\" { clock = x }\n  \
                 map mem 0 size 4K = dram\n}\n";
-    let err = crate::machine::build("t.machine", text, &registry, &options)
+    let err = rsemu_core::machine::build("t.machine", text, &registry, &options)
         .expect_err("a core with no `space =` cannot fetch");
     let text = alloc::format!("{err}");
     assert!(text.contains("address space"), "{text}");
@@ -1088,7 +1088,7 @@ fn a_machine_file_can_reach_every_extension_the_core_accepts() {
 #[test]
 fn an_extension_named_in_a_machine_file_reaches_the_core() {
     let (registry, mut options) = options_with_the_core();
-    let kept: Arc<crate::core::Captured<X86>> = Arc::new(crate::core::Captured::new());
+    let kept: Arc<rsemu_core::Captured<X86>> = Arc::new(rsemu_core::Captured::new());
     let mine = Arc::clone(&kept);
     options.bindings.replace("cpu.x86", move |props| {
         let cpu = Arc::new(X86::from_props_defaulting(props, super::Variant::I80486)?);
@@ -1100,7 +1100,7 @@ fn an_extension_named_in_a_machine_file_reaches_the_core() {
                 object cpu \"cpu.x86\" { clock = x, space = mem, variant = \"80486\", \
                 cr4 = true, msr = true, cx8 = true, pse = true }\n  \
                 map mem 0 size 4K = dram\n}\n";
-    crate::machine::build("t.machine", text, &registry, &options).expect("it builds");
+    rsemu_core::machine::build("t.machine", text, &registry, &options).expect("it builds");
     let cpu = kept.take().expect("the constructor kept a handle");
     let features = cpu.config().features;
     assert!(features.cr4 && features.msr && features.cx8 && features.pse);
@@ -1112,7 +1112,7 @@ fn an_extension_named_in_a_machine_file_reaches_the_core() {
 #[test]
 fn a_machine_file_selects_x86_64_v2_by_level() {
     let (registry, mut options) = options_with_the_core();
-    let kept: Arc<crate::core::Captured<X86>> = Arc::new(crate::core::Captured::new());
+    let kept: Arc<rsemu_core::Captured<X86>> = Arc::new(rsemu_core::Captured::new());
     let mine = Arc::clone(&kept);
     options.bindings.replace("cpu.x86", move |props| {
         let cpu = Arc::new(X86::from_props_defaulting(props, super::Variant::I80486)?);
@@ -1124,14 +1124,14 @@ fn a_machine_file_selects_x86_64_v2_by_level() {
                 object cpu \"cpu.x86\" { clock = x, space = mem, variant = \"x86-64\", \
                 level = \"v2\" }\n  \
                 map mem 0 size 4K = dram\n}\n";
-    crate::machine::build("t.machine", text, &registry, &options).expect("it builds");
+    rsemu_core::machine::build("t.machine", text, &registry, &options).expect("it builds");
     let cpu = kept.take().expect("the constructor kept a handle");
     assert_eq!(cpu.config().features, Features::X86_64_V2);
 }
 
 #[test]
 fn the_level_property_is_a_preset_the_overrides_refine() {
-    use crate::core::props::Props;
+    use rsemu_core::props::Props;
     let level = |extra: &[(&str, bool)], level: &str, variant: &str| {
         let mut props = Props::new().with("variant", variant).with("level", level);
         for &(name, on) in extra {
@@ -1189,7 +1189,7 @@ fn an_impossible_extension_set_is_refused_with_the_missing_prerequisite() {
                 object cpu \"cpu.x86\" { clock = x, space = mem, variant = \"x86-64\", \
                 sse2 = false }\n  \
                 map mem 0 size 4K = dram\n}\n";
-    let err = crate::machine::build("t.machine", text, &registry, &options)
+    let err = rsemu_core::machine::build("t.machine", text, &registry, &options)
         .expect_err("a long-mode part without SSE2 is not a processor anyone shipped");
     let text = alloc::format!("{err}");
     assert!(text.contains("sse2"), "{text}");
@@ -1202,7 +1202,7 @@ fn an_iospace_that_names_nothing_is_a_machine_error() {
                 object dram \"ram\" { size = 4K }\n  \
                 object cpu \"cpu.x86\" { clock = x, space = mem, iospace = \"ports\" }\n  \
                 map mem 0 size 4K = dram\n}\n";
-    let err = crate::machine::build("t.machine", text, &registry, &options)
+    let err = rsemu_core::machine::build("t.machine", text, &registry, &options)
         .expect_err("there is no space called `ports`");
     let text = alloc::format!("{err}");
     assert!(text.contains("ports"), "{text}");
@@ -1228,7 +1228,7 @@ fn a_machine_file_names_the_core_gives_it_two_spaces_and_it_runs() {
                 map mem  0x00000 size 64K = ram\n  \
                 map mem  0xffff0 size 16  = boot\n  \
                 map port 0 size 64K = io\n}\n";
-    let mut machine = match crate::machine::build("t.machine", text, &registry, &options) {
+    let mut machine = match rsemu_core::machine::build("t.machine", text, &registry, &options) {
         Ok(m) => m,
         Err(e) => panic!("the board does not realize: {e}"),
     };
@@ -1238,14 +1238,14 @@ fn a_machine_file_names_the_core_gives_it_two_spaces_and_it_runs() {
     // whole scheduling round, because `run_for` runs whole rounds and a shorter
     // span on a board with no periodic device would run none of it (§11.6).
     machine
-        .run_for(crate::core::clock::GlobalTime::from_nanos(2_000_000))
+        .run_for(rsemu_core::clock::GlobalTime::from_nanos(2_000_000))
         .expect("it runs");
     let port = machine.space("port").expect("the I/O space");
     assert_eq!(
         port.read(
             0x42,
-            crate::core::value::Width::U8,
-            crate::core::space::MemAttrs::DEFAULT,
+            rsemu_core::value::Width::U8,
+            rsemu_core::space::MemAttrs::DEFAULT,
         )
         .expect("a port"),
         0x5a,
@@ -1265,8 +1265,8 @@ fn a_machine_file_names_the_core_gives_it_two_spaces_and_it_runs() {
 /// processor that never had the instructions would hold.
 #[test]
 fn an_older_chunk_migrates_to_what_this_build_writes() {
-    use crate::core::state::StateReader;
     use alloc::borrow::Cow;
+    use rsemu_core::state::StateReader;
     let m = machine();
     m.set_regs(|r| {
         r.rax = 0x1234;
@@ -1290,8 +1290,8 @@ fn an_older_chunk_migrates_to_what_this_build_writes() {
     let v8 = &v9[..v9.len() - 8];
 
     let table = {
-        let mut m = crate::core::state::Migrations::new();
-        crate::cpu::x86::migrations(&mut m).expect("the component's migrations");
+        let mut m = rsemu_core::state::Migrations::new();
+        crate::migrations(&mut m).expect("the component's migrations");
         m
     };
     assert_eq!(table.steps_for("cpu.x86"), alloc::vec![8, 9, 10]);
@@ -1341,7 +1341,7 @@ fn state_round_trips_through_a_snapshot() {
     m.cpu.reset(ResetKind::Cold);
     assert_ne!(m.cpu.regs(), before);
 
-    let reader = crate::core::state::StateReader::new(&bytes).unwrap();
+    let reader = rsemu_core::state::StateReader::new(&bytes).unwrap();
     let (_, _, data) = reader.load_raw("/cpu0").unwrap();
     let mut chunk = ChunkReader::new(data);
     m.cpu.load(&mut chunk).unwrap();
@@ -1371,7 +1371,7 @@ fn a_warm_reset_keeps_the_general_registers_and_a_cold_one_does_not() {
 
 #[test]
 fn the_variant_property_picks_the_part() {
-    use crate::core::props::Props;
+    use rsemu_core::props::Props;
     let cpu = X86::from_props(&Props::new().with("variant", "8086")).unwrap();
     assert_eq!(cpu.config().variant, Variant::I8086);
 
@@ -1397,7 +1397,7 @@ fn the_variant_property_picks_the_part() {
 
 #[test]
 fn the_interrupt_pin_drives_the_core_through_a_wire() {
-    use crate::core::wire::{Level, WireId, WireSink};
+    use rsemu_core::wire::{Level, WireId, WireSink};
     let m = machine();
     let a = WireId(1);
     let b = WireId(2);
@@ -3718,7 +3718,7 @@ fn a_snapshot_round_trips_the_hidden_descriptor_caches() {
     pc.cpu.reset(ResetKind::Cold);
     assert_ne!(pc.cpu.sys(), sys_before);
 
-    let reader = crate::core::state::StateReader::new(&bytes).unwrap();
+    let reader = rsemu_core::state::StateReader::new(&bytes).unwrap();
     let (_, _, data) = reader.load_raw("/cpu0").unwrap();
     let mut chunk = ChunkReader::new(data);
     pc.cpu.load(&mut chunk).unwrap();
@@ -3754,7 +3754,7 @@ fn the_first_sixty_four_bytes_of_a_saved_core_are_gdbs_register_block() {
         pc.cpu.save(&mut chunk).unwrap();
     }
     let bytes = writer.to_vec().unwrap();
-    let reader = crate::core::state::StateReader::new(&bytes).unwrap();
+    let reader = rsemu_core::state::StateReader::new(&bytes).unwrap();
     let (_, _, data) = reader.load_raw("/cpu0").unwrap();
     for i in 0..9u32 {
         let offset = (i * 4) as usize;
@@ -4654,7 +4654,7 @@ fn two_saves_of_the_same_state_are_byte_identical() {
 
     let first = snapshot(&pc.cpu);
     pc.cpu.reset(ResetKind::Cold);
-    let reader = crate::core::state::StateReader::new(&first).unwrap();
+    let reader = rsemu_core::state::StateReader::new(&first).unwrap();
     let (_, _, data) = reader.load_raw("/cpu0").unwrap();
     let mut chunk = ChunkReader::new(data);
     pc.cpu.load(&mut chunk).unwrap();
@@ -4806,7 +4806,7 @@ fn the_a20_gate_masks_address_bit_twenty_and_nothing_else() {
 
 #[test]
 fn wiring_an_a20_pin_shuts_the_gate_because_a_fresh_net_sits_low() {
-    use crate::core::wire::{Level, Wire, WireId};
+    use rsemu_core::wire::{Level, Wire, WireId};
 
     let pc = pc386();
     assert!(pc.cpu.a20_open(), "nothing has wired a gate");
@@ -4924,9 +4924,9 @@ fn a_halt_in_the_middle_of_a_run_reports_what_ran_before_it() {
 /// into a region whose device pulls the pin — is taken at the next boundary.
 #[test]
 fn a_reset_pulsed_inside_a_run_is_taken_at_the_next_instruction() {
-    use crate::core::space::{MemAttrs, MemOps, MemResult};
-    use crate::core::sync::Mutex;
     use alloc::sync::Weak;
+    use rsemu_core::space::{MemAttrs, MemOps, MemResult};
+    use rsemu_core::sync::Mutex;
 
     #[derive(Debug)]
     struct ResetPort(Mutex<Option<Weak<super::Lines>>>);
@@ -5075,11 +5075,11 @@ fn the_counter_a_guest_reads_advances_by_the_budget_and_not_by_the_debt() {
 /// through a `RIP`-relative address.
 mod long_mode {
     use super::*;
-    use crate::core::state::StateReader;
-    use crate::core::wire::{LocalController, Startup};
-    use crate::cpu::x86::Features;
-    use crate::cpu::x86::paging::Mode;
-    use crate::cpu::x86::prot::{apic_base, cr4, efer, msr};
+    use crate::Features;
+    use crate::paging::Mode;
+    use crate::prot::{apic_base, cr4, efer, msr};
+    use rsemu_core::state::StateReader;
+    use rsemu_core::wire::{LocalController, Startup};
 
     /// Where the long-mode tests put their page tables and their code.
     ///
@@ -5624,7 +5624,7 @@ mod long_mode {
 
     #[test]
     fn leaf_7_is_reachable_exactly_when_something_needs_it() {
-        use crate::cpu::x86::exec::structured_extended;
+        use crate::exec::structured_extended;
         // *Intel SDM* volume 2, `CPUID`, table 3-8, leaf 07H: sub-leaf 0's
         // `EAX` is the highest sub-leaf, and `EBX`/`ECX`/`EDX` the feature
         // bits, built from the lattice by one function the maximum asks too.
@@ -7190,7 +7190,7 @@ mod long_mode {
     fn the_disassembler_prints_the_sixty_four_bit_forms() {
         // One table, one decoder: the disassembler follows the interpreter
         // into 64-bit mode without a second opcode list.
-        use crate::cpu::x86::disasm::disassemble_as;
+        use crate::disasm::disassemble_as;
         let at64 = |bytes: &[u8]| {
             let d = disassemble_as(isa::Gen::I386, isa::Bits::B64, 0, 0x1000, bytes);
             alloc::format!("{d}")
@@ -7247,9 +7247,9 @@ mod long_mode {
     /// rest of the file.
     mod host_exits {
         use super::*;
-        use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason, ExitingCore};
-        use crate::core::sched::Budget;
-        use crate::cpu::x86::{Engine, FaultDetail, VectorSet};
+        use crate::{Engine, FaultDetail, VectorSet};
+        use rsemu_core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason, ExitingCore};
+        use rsemu_core::sched::Budget;
 
         /// Every engine this build has. The interpreter is the oracle; the
         /// translating engines must stop on the same instruction with the same
@@ -7438,9 +7438,9 @@ mod long_mode {
         /// in the mask the open-bus model a PC has is unchanged.
         #[test]
         fn a_refused_access_is_a_page_fault_exit_for_a_host_that_takes_faults() {
-            use crate::core::exec::Access;
-            use crate::core::space::{MemAttrs, Perms, RamStore, Region};
-            use crate::core::value::Width;
+            use rsemu_core::exec::Access;
+            use rsemu_core::space::{MemAttrs, Perms, RamStore, Region};
+            use rsemu_core::value::Width;
             const RO: u64 = 0x50_0000;
             const NOEXEC: u64 = 0x60_0000;
             const NOTHING: u64 = 0x70_0000;
@@ -7523,7 +7523,7 @@ mod long_mode {
         /// never took it.
         #[test]
         fn every_engine_counts_delivered_events_and_not_host_exits() {
-            let _exc = crate::core::trace::counting_exceptions();
+            let _exc = rsemu_core::trace::counting_exceptions();
             let expect = |pc: &Pc, rows: &[(&str, bool, u64)]| {
                 let got = exc_rows(&pc.cpu);
                 if cfg!(feature = "trace") {
@@ -7960,8 +7960,8 @@ mod long_mode {
     /// volume 2 instruction pages, named on each test.
     mod xsave {
         use super::*;
-        use crate::cpu::x86::fpu::{Sse, X87, mxcsr};
-        use crate::cpu::x86::prot::xcr0;
+        use crate::fpu::{Sse, X87, mxcsr};
+        use crate::prot::xcr0;
 
         /// `0x48`, `REX.W`.
         const REX_W: u8 = 0x48;
@@ -8365,7 +8365,7 @@ mod long_mode {
                 assert_eq!(pc.cpu.sse().xmm, before_sse.xmm, "all sixteen came back");
                 assert_eq!(
                     pc.cpu.x87().raw(0),
-                    crate::float::x87::F80::new(0x4000, 0xc90f_daa2_2168_c235)
+                    rsemu_float::x87::F80::new(0x4000, 0xc90f_daa2_2168_c235)
                 );
             }
         }
@@ -8778,13 +8778,7 @@ mod long_mode {
             let text = |bytes: &[u8]| {
                 let mut b = bytes.to_vec();
                 b.resize(16, 0);
-                let d = crate::cpu::x86::disasm::disassemble_as(
-                    isa::Gen::I386,
-                    isa::Bits::B64,
-                    0,
-                    0,
-                    &b,
-                );
+                let d = crate::disasm::disassemble_as(isa::Gen::I386, isa::Bits::B64, 0, 0, &b);
                 alloc::format!("{d}")
             };
             assert_eq!(text(&XGETBV), "xgetbv");
@@ -8808,9 +8802,9 @@ mod long_mode {
 /// what makes it a rounding-mode test.
 mod fp {
     use super::*;
-    use crate::cpu::x86::fpu::{Sse, Tag, cw, mxcsr, sw};
-    use crate::cpu::x86::prot::cr4;
-    use crate::float::x87::F80;
+    use crate::fpu::{Sse, Tag, cw, mxcsr, sw};
+    use crate::prot::cr4;
+    use rsemu_float::x87::F80;
 
     /// Scratch addresses these tests load from and store to.
     mod fpat {
@@ -9430,7 +9424,7 @@ mod fp {
         let x = pc.cpu.x87();
         assert_eq!(x.top(), 7, "fbstp popped its copy");
         let (want, _) =
-            crate::float::x87::from_signed(-123_456_789_012_345_678, 64, crate::float::Env::X87);
+            rsemu_float::x87::from_signed(-123_456_789_012_345_678, 64, rsemu_float::Env::X87);
         assert_eq!(x.raw(0), want, "and the value in between was exact");
         assert_eq!(x.status & sw::EXCEPTIONS, 0);
 
@@ -9456,7 +9450,7 @@ mod fp {
             run(&pc, &code);
             assert_eq!(
                 read_bcd(&pc, fpat::OUT),
-                crate::float::x87::BCD_INDEFINITE,
+                rsemu_float::x87::BCD_INDEFINITE,
                 "{bits:#x}"
             );
             assert_ne!(pc.cpu.x87().status & sw::IE, 0);
@@ -10047,11 +10041,7 @@ mod fp {
         pc.write(HANDLER, &[0xf4]);
         run(&pc, &[0xd9, 0xe8, 0xf4]);
         assert_eq!(pc.regs().rip, at::CODE0 + 3, "the escape did nothing");
-        assert_eq!(
-            pc.cpu.x87(),
-            crate::cpu::x86::fpu::X87::new(),
-            "and left no state"
-        );
+        assert_eq!(pc.cpu.x87(), crate::fpu::X87::new(), "and left no state");
 
         // `CR0.EM` is how software on such a part asks to be told: with it set
         // the escape becomes `#NM` and an emulator library takes over.
@@ -10731,7 +10721,7 @@ mod fp {
         pc.cpu.reset(ResetKind::Cold);
         assert_ne!(pc.cpu.x87(), x87_before, "there is something to lose");
 
-        let reader = crate::core::state::StateReader::new(&bytes).unwrap();
+        let reader = rsemu_core::state::StateReader::new(&bytes).unwrap();
         let (_, _, data) = reader.load_raw("/cpu0").unwrap();
         let mut chunk = ChunkReader::new(data);
         pc.cpu.load(&mut chunk).unwrap();
@@ -11580,7 +11570,7 @@ mod fp {
 
     #[test]
     fn the_approximations_are_correctly_rounded_across_the_normal_range() {
-        use crate::cpu::x86::fpexec::{approx_reciprocal, approx_reciprocal_sqrt};
+        use crate::fpexec::{approx_reciprocal, approx_reciprocal_sqrt};
         // The check itself can say no: one unit in the last place either way
         // of 1/3 and of 1/sqrt(2) is refused.
         assert!(correctly_rounded(0x4040_0000, 0x3eaa_aaab, false));
@@ -11759,10 +11749,10 @@ mod fp {
 /// command register, with nothing supplied by hand.
 mod multiprocessor {
     use super::*;
-    use crate::core::state::StateReader;
-    use crate::core::sync::{AtomicU64, Ordering};
-    use crate::core::wire::{LocalController, Startup};
-    use crate::cpu::x86::prot::{apic_base, cr4, msr, mtrr};
+    use crate::prot::{apic_base, cr4, msr, mtrr};
+    use rsemu_core::state::StateReader;
+    use rsemu_core::sync::{AtomicU64, Ordering};
+    use rsemu_core::wire::{LocalController, Startup};
 
     /// The page a Start-Up names in these tests: linear `0x8000`.
     const PAGE: u8 = 0x08;
@@ -11908,7 +11898,7 @@ mod multiprocessor {
 
     #[test]
     fn the_init_pin_holds_the_processor_in_reset_while_it_is_asserted() {
-        use crate::core::wire::{Level, Wire, WireId};
+        use rsemu_core::wire::{Level, Wire, WireId};
 
         let pc = pc386();
         pc.start_protected();
@@ -11961,15 +11951,11 @@ mod multiprocessor {
         // file naming one on an 8088 is told so rather than given a pin that
         // does nothing.
         let m = machine();
-        assert!(
-            m.cpu
-                .sink("init", &[crate::core::wire::WireId(1)])
-                .is_none()
-        );
+        assert!(m.cpu.sink("init", &[rsemu_core::wire::WireId(1)]).is_none());
         let pc = pc386();
         assert!(
             pc.cpu
-                .sink("init", &[crate::core::wire::WireId(1)])
+                .sink("init", &[rsemu_core::wire::WireId(1)])
                 .is_some()
         );
     }
@@ -12611,7 +12597,7 @@ mod multiprocessor {
         let mut writer = StateWriter::new(shape);
         {
             let mut chunk = writer
-                .chunk("/cpu0", "cpu.x86", crate::cpu::x86::CLASS.version)
+                .chunk("/cpu0", "cpu.x86", crate::CLASS.version)
                 .unwrap();
             pc.cpu.save(&mut chunk).unwrap();
         }
@@ -12636,9 +12622,9 @@ mod multiprocessor {
 /// *Intel SDM* volume 2; the aliasing is volume 1 §9.5.
 mod mmx {
     use super::*;
-    use crate::cpu::x86::fpu::{Sse, Tag, mxcsr, sw};
-    use crate::cpu::x86::prot::{cr0, cr4};
-    use crate::float::x87::F80;
+    use crate::fpu::{Sse, Tag, mxcsr, sw};
+    use crate::prot::{cr0, cr4};
+    use rsemu_float::x87::F80;
 
     /// Scratch memory: two operands and a result.
     const A: u64 = 0xb000;
@@ -13332,13 +13318,13 @@ mod mmx {
         let mut writer = StateWriter::new(shape);
         {
             let mut chunk = writer
-                .chunk("/cpu0", "cpu.x86", crate::cpu::x86::CLASS.version)
+                .chunk("/cpu0", "cpu.x86", crate::CLASS.version)
                 .unwrap();
             pc.cpu.save(&mut chunk).unwrap();
         }
         let bytes = writer.to_vec().unwrap();
         let restored = mmxpc();
-        let reader = crate::core::state::StateReader::new(&bytes).unwrap();
+        let reader = rsemu_core::state::StateReader::new(&bytes).unwrap();
         let (_, _, data) = reader.load_raw("/cpu0").unwrap();
         let mut chunk = ChunkReader::new(data);
         restored.cpu.load(&mut chunk).unwrap();
@@ -13465,8 +13451,8 @@ mod mmx {
 
     #[test]
     fn rex_widens_movd_and_never_extends_an_mm_register() {
-        use crate::cpu::x86::disasm::disassemble_as;
-        use crate::cpu::x86::isa::{Bits, Gen};
+        use crate::disasm::disassemble_as;
+        use crate::isa::{Bits, Gen};
         let text =
             |bytes: &[u8]| alloc::format!("{}", disassemble_as(Gen::I386, Bits::B64, 0, 0, bytes));
         assert!(text(&[0x48, 0x0f, 0x6e, 0xc0]).ends_with("movq mm0, rax"));
@@ -13502,7 +13488,7 @@ mod mmx {
 
 mod v2 {
     use super::*;
-    use crate::cpu::x86::prot::cr4;
+    use crate::prot::cr4;
 
     /// Scratch memory, sixteen-byte aligned.
     const DATA: u64 = 0xb000;
@@ -14097,7 +14083,7 @@ mod v2 {
 /// has to be what the address space would have served, charged the same.
 mod fetch_window {
     use super::*;
-    use crate::core::space::RegionRef;
+    use rsemu_core::space::RegionRef;
 
     /// Where the test program sits: real mode, `0000:1000`.
     const CODE: u64 = 0x1000;

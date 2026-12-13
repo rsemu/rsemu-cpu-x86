@@ -647,7 +647,7 @@ pub mod cr4 {
     /// set: `XGETBV`, `XSETBV` and the `XSAVE` family are `#UD` without it,
     /// and `CPUID` leaf 1's `OSXSAVE` bit reads it back live.
     ///
-    /// Settable only on a part with [`Features::xsave`](crate::cpu::x86::Features::xsave)
+    /// Settable only on a part with [`Features::xsave`](crate::Features::xsave)
     /// — a write that sets it on any other is `#GP(0)` (*Intel SDM* volume 3
     /// §2.5 and §2.6), because an operating system reads the bit back through
     /// `CPUID` and would otherwise be told it has enabled something that does
@@ -655,7 +655,7 @@ pub mod cr4 {
     pub const OSXSAVE: u64 = 1 << 18;
     /// `RDFSBASE`, `RDGSBASE`, `WRFSBASE` and `WRGSBASE` are enabled: without
     /// it they raise `#UD` even on a part that has them. Settable only on a
-    /// part with [`Features::fsgsbase`](crate::cpu::x86::Features::fsgsbase),
+    /// part with [`Features::fsgsbase`](crate::Features::fsgsbase),
     /// for `OSXSAVE`'s reason.
     pub const FSGSBASE: u64 = 1 << 16;
 }
@@ -821,7 +821,7 @@ pub mod msr {
     /// *Intel SDM* volume 3A §10.4.4 and volume 4 Table 2-2. The one register
     /// here whose state does not live in this core: see
     /// [`apic_base`](super::apic_base) and
-    /// [`LocalController`](crate::core::wire::LocalController).
+    /// [`LocalController`](rsemu_core::wire::LocalController).
     pub const APIC_BASE: u32 = 0x1b;
     /// `IA32_MISC_ENABLE`: the architectural feature-control register.
     ///
@@ -871,7 +871,7 @@ pub mod msr {
     /// `IA32_TSC_AUX`: the doubleword `RDTSCP` returns in `ECX` beside the
     /// counter — an operating system keeps its processor number here. Its
     /// upper half is reserved. Exists on a part with
-    /// [`Features::rdtscp`](crate::cpu::x86::Features::rdtscp).
+    /// [`Features::rdtscp`](crate::Features::rdtscp).
     pub const TSC_AUX: u32 = 0xc000_0103;
     /// `IA32_GS_BASE`.
     pub const GS_BASE: u32 = 0xc000_0101;
@@ -1423,7 +1423,7 @@ pub const TSS_SEG_ORDER: [u8; 6] = [seg::ES, seg::CS, seg::SS, seg::DS, seg::FS,
 use super::exec::{Ex, Exec, Fault, Origin, VEC_GP, VEC_NP, VEC_SS, VEC_TS, VEC_UD};
 use super::flags;
 use super::isa::{Fields, Op};
-use crate::core::value::Width;
+use rsemu_core::value::Width;
 
 /// Byte offset of the task-priority register within a local APIC's register
 /// page — *Intel SDM* volume 3A §11.4.4, table 11-1.
@@ -3742,7 +3742,7 @@ impl Exec<'_> {
     ///
     /// # Errors
     ///
-    /// `#UD` on a part without [`Features::rdtscp`](crate::cpu::x86::Features::rdtscp),
+    /// `#UD` on a part without [`Features::rdtscp`](crate::Features::rdtscp),
     /// and `#GP(0)` outside ring 0 while `CR4.TSD` is set.
     pub(super) fn rdtscp(&mut self) -> Ex<()> {
         if !self.cfg.features.rdtscp {
@@ -4100,7 +4100,7 @@ impl Exec<'_> {
     ///
     /// # Errors
     ///
-    /// `#UD` on a part without [`Features::fsgsbase`](crate::cpu::x86::Features::fsgsbase),
+    /// `#UD` on a part without [`Features::fsgsbase`](crate::Features::fsgsbase),
     /// outside 64-bit mode, or with `CR4.FSGSBASE` clear; `#GP(0)` for a
     /// non-canonical base.
     pub(super) fn segment_base(&mut self, f: &Fields, op: Op) -> Ex<()> {

@@ -1,8 +1,8 @@
 use super::*;
-use crate::core::space::{RamStore, Region};
-use crate::cpu::x86::differential::{self, Case};
-use crate::cpu::x86::paging::pte;
-use crate::cpu::x86::{Engine, X86};
+use crate::differential::{self, Case};
+use crate::paging::pte;
+use crate::{Engine, X86};
+use rsemu_core::space::{RamStore, Region};
 
 /// A core on `space`, in the world `case` describes, running on `engine`.
 fn core(case: &Case, space: Arc<AddressSpace>, engine: Engine) -> X86 {
@@ -20,10 +20,10 @@ fn open_bus(cpu: &X86) -> u8 {
 /// read, and does nothing else.
 #[derive(Debug)]
 struct RaiseOnRead {
-    cpu: crate::core::sync::Mutex<alloc::sync::Weak<X86>>,
+    cpu: rsemu_core::sync::Mutex<alloc::sync::Weak<X86>>,
 }
 
-impl crate::core::space::MemOps for RaiseOnRead {
+impl rsemu_core::space::MemOps for RaiseOnRead {
     fn read(&self, _offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
         dst.fill(0);
         if attrs.debug {
@@ -54,8 +54,8 @@ fn raising_core(engine: Engine, program: &[u8]) -> Arc<X86> {
         ram.write_u8(n as u64, *byte).expect("the program fits");
     }
     let dev = Arc::new(RaiseOnRead {
-        cpu: crate::core::sync::Mutex::with_rank(
-            crate::core::sync::LockRank::LEAF,
+        cpu: rsemu_core::sync::Mutex::with_rank(
+            rsemu_core::sync::LockRank::LEAF,
             alloc::sync::Weak::new(),
         ),
     });
@@ -68,7 +68,7 @@ fn raising_core(engine: Engine, program: &[u8]) -> Arc<X86> {
             Region::io(
                 "raiser",
                 0x1000,
-                Arc::clone(&dev) as Arc<dyn crate::core::space::MemOps>,
+                Arc::clone(&dev) as Arc<dyn rsemu_core::space::MemOps>,
             ),
             differential::BASE + RAISER_RAM,
         )
@@ -164,13 +164,13 @@ fn agree_on_a_raiser(program: &[u8]) {
 /// incidental parts removed.
 #[derive(Debug)]
 struct DirectoryThatRaises {
-    cpu: crate::core::sync::Mutex<alloc::sync::Weak<X86>>,
+    cpu: rsemu_core::sync::Mutex<alloc::sync::Weak<X86>>,
     /// How many walks have read it, and which one raises.
-    seen: crate::core::sync::AtomicU64,
+    seen: rsemu_core::sync::AtomicU64,
     at: u64,
 }
 
-impl crate::core::space::MemOps for DirectoryThatRaises {
+impl rsemu_core::space::MemOps for DirectoryThatRaises {
     fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
         // Only index 0 is ever asked for: every linear address this
         // fixture uses is below 4 MiB, so `linear >> 22` is zero.
@@ -185,7 +185,7 @@ impl crate::core::space::MemOps for DirectoryThatRaises {
         if attrs.debug {
             return Ok(());
         }
-        if self.seen.fetch_add(1, crate::core::sync::Ordering::Relaxed) == self.at
+        if self.seen.fetch_add(1, rsemu_core::sync::Ordering::Relaxed) == self.at
             && let Some(cpu) = self.cpu.lock().upgrade()
         {
             cpu.set_intr_vector(0x20);
@@ -241,11 +241,11 @@ fn walking_core(engine: Engine, at: u64) -> Arc<X86> {
         );
     }
     let dir = Arc::new(DirectoryThatRaises {
-        cpu: crate::core::sync::Mutex::with_rank(
-            crate::core::sync::LockRank::LEAF,
+        cpu: rsemu_core::sync::Mutex::with_rank(
+            rsemu_core::sync::LockRank::LEAF,
             alloc::sync::Weak::new(),
         ),
-        seen: crate::core::sync::AtomicU64::new(0),
+        seen: rsemu_core::sync::AtomicU64::new(0),
         at,
     });
     let space = AddressSpace::new("mem", 32);
@@ -257,7 +257,7 @@ fn walking_core(engine: Engine, at: u64) -> Arc<X86> {
             Region::io(
                 "directory",
                 0x1000,
-                Arc::clone(&dir) as Arc<dyn crate::core::space::MemOps>,
+                Arc::clone(&dir) as Arc<dyn rsemu_core::space::MemOps>,
             ),
             PDIR_DEV,
         )
@@ -693,7 +693,7 @@ fn long_mode_serves_its_memory_inline_and_no_other_world_does() {
 /// at all — the test above is what says so.
 #[test]
 fn an_inlined_access_publishes_the_position_an_interpreted_one_publishes() {
-    use crate::core::sched::TickCursor;
+    use rsemu_core::sched::TickCursor;
 
     let case = busy(2);
     let (space_a, _ram_a) = differential::machine(&case);
@@ -776,7 +776,7 @@ fn an_inlined_store_breaks_the_reservations_an_interpreted_one_breaks() {
     let reserve = |space: &Arc<AddressSpace>| {
         (0..case.ram_size() / 1024)
             .map(|granule| {
-                let slot = crate::core::space::MonitorSlot::new(Arc::clone(space), 10)
+                let slot = rsemu_core::space::MonitorSlot::new(Arc::clone(space), 10)
                     .expect("a monitor slot");
                 slot.reserve(differential::BASE + granule * 1024);
                 slot
@@ -793,7 +793,7 @@ fn an_inlined_store_breaks_the_reservations_an_interpreted_one_breaks() {
         !HOST_COMPILES || jit.jit_stats().expect("statistics").fast_stores > 0,
         "no store was served inline, so this proves nothing"
     );
-    let survivors = |slots: &[crate::core::space::MonitorSlot]| {
+    let survivors = |slots: &[rsemu_core::space::MonitorSlot]| {
         slots
             .iter()
             .map(|s| s.holds())

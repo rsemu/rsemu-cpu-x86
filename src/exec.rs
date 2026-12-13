@@ -93,14 +93,14 @@
 
 use alloc::vec::Vec;
 
-use crate::core::error::BusError;
-use crate::core::exec::{Access as ExitAccess, Exit, ExitReason};
-use crate::core::rand::Stream;
-use crate::core::sched::{Stops, TickCursor};
-use crate::core::space::{
+use rsemu_core::error::BusError;
+use rsemu_core::exec::{Access as ExitAccess, Exit, ExitReason};
+use rsemu_core::rand::Stream;
+use rsemu_core::sched::{Stops, TickCursor};
+use rsemu_core::space::{
     AccessCache, AccessPurpose, AddressSpace, DirectSpan, MemAttrs, Perms, ReadCache,
 };
-use crate::core::value::{Endian, Width};
+use rsemu_core::value::{Endian, Width};
 
 use super::fpu::{Sse, X87};
 use super::hostexit::{FaultDetail, HostExits};
@@ -3088,7 +3088,7 @@ impl<'a> Exec<'a> {
     ///
     /// The general registers are not specified by Intel and are left alone,
     /// which is what hardware does — a cold
-    /// [`Device::reset`](crate::core::device::Device::reset) zeroes them
+    /// [`Device::reset`](rsemu_core::device::Device::reset) zeroes them
     /// separately, because determinism is a first-class mode.
     fn reset_sequence(&mut self) {
         self.state.reset_pending = false;
@@ -3150,7 +3150,7 @@ impl<'a> Exec<'a> {
     /// flag rather than a second sequence beside it: everything Table 9-1's
     /// INIT column preserves, the *sequence* preserves already. What zeroes the
     /// register files is a cold
-    /// [`Device::reset`](crate::core::device::Device::reset) — the power-up
+    /// [`Device::reset`](rsemu_core::device::Device::reset) — the power-up
     /// column — and that is a different entry point. Two sequences that agreed
     /// field for field would be two places to keep in step, and the second one
     /// would drift.

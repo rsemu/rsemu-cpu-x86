@@ -10,8 +10,8 @@ use alloc::string::ToString;
 
 use super::avx::*;
 use super::*;
-use crate::cpu::x86::fpu::mxcsr;
-use crate::cpu::x86::prot::{cr4, xcr0};
+use crate::fpu::mxcsr;
+use crate::prot::{cr4, xcr0};
 
 /// A part with AVX2, FMA and F16C on top of AVX.
 fn features2() -> Features {

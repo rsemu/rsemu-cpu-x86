@@ -15,10 +15,10 @@
 //! PC family's (`dev/pc/apic/cpu_tests.rs`).
 
 use super::*;
-use crate::core::space::{MemAttrs, MemOps, MemResult};
-use crate::core::state::StateReader;
-use crate::core::sync::{AtomicU64, Mutex, Ordering};
-use crate::core::wire::{LocalController, Notice, Startup};
+use rsemu_core::space::{MemAttrs, MemOps, MemResult};
+use rsemu_core::state::StateReader;
+use rsemu_core::sync::{AtomicU64, Mutex, Ordering};
+use rsemu_core::wire::{LocalController, Notice, Startup};
 
 /// `inc eax ; inc ebx ; jmp` back to the first: a loop that only counts.
 const SPIN: [u8; 4] = [0x40, 0x43, 0xeb, 0xfc];
