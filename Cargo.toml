@@ -35,7 +35,7 @@ exclude = [
 
 [dependencies]
 rsemu-float = { version = "0.2", default-features = false, optional = true }
-rsemu-core = { version = "0.2.3", default-features = false }
+rsemu-core = { version = "0.2.3", default-features = false, optional = true }
 rsemu-ir = { version = "0.2", default-features = false, optional = true }
 rsemu-jit = { version = "0.2", default-features = false, optional = true }
 
@@ -67,7 +67,7 @@ default = ["std", "cpu-x86"]
 # tables. Gated against SingleStepTests/8088 — a corpus captured from real
 # silicon — run both as an 8088 and as a 386. Adds no dependencies and is
 # `no_std + alloc`.
-cpu-x86 = ["rsemu-float", "rsemu-float/float"]
+cpu-x86 = ["dep:rsemu-core", "rsemu-float", "rsemu-float/float"]
 
 # The x86 IR frontend (src/cpu/x86/lift.rs): lifting 32-bit protected-mode
 # guest instructions into `ir::Block`s — the *second* frontend for the
@@ -117,13 +117,13 @@ jit-x86 = ["rsemu-jit", "rsemu-jit/jit-x86", "jit", "std", "rsemu-ir", "rsemu-ir
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std"]
+std = ["rsemu-core?/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std"]
 
 # `core`'s `test-support`, forwarded: the code here names it.
-test-support = ["rsemu-core/test-support"]
+test-support = ["rsemu-core?/test-support"]
 
 # `core`'s `trace`, forwarded: the code here names it.
-trace = ["rsemu-core/trace"]
+trace = ["rsemu-core?/trace"]
 
 # The optional dependency on `rsemu-float`, turned on by the features that need it.
 rsemu-float = ["dep:rsemu-float"]

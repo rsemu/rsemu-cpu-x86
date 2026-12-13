@@ -1,5 +1,8 @@
 //! Intel x86: the 8086 and 8088 in real mode, the 80386 and 80486 with
 //! protection, paging and 32-bit operands, and x86-64 with long mode.
+
+// Keep the summary when this component is disabled. The links below need its API.
+#![cfg(feature = "cpu-x86")]
 //!
 //! `ROADMAP.md` §6 calls x86 "the hard one". One interpreter covers every
 //! part, selected by [`Variant`] and [`Features`] rather than by a second
@@ -375,7 +378,6 @@
 //! that people reach for when x86 gets hard and records that all three are
 //! forbidden.
 
-#![cfg(feature = "cpu-x86")]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
