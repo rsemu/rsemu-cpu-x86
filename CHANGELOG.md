@@ -10,6 +10,15 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.3](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.2...v0.4.3) - 2026-12-13
+
+### Other
+
+- build sibling crates only for components that need them
+- publish releases using crates.io trusted publishing
+- import APIs directly from their owning crates
+- align contributor guidance with the split repositories
+- show a runnable catalog example and the local checkout layout
 ## [0.4.2](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.1...v0.4.2) - 2026-12-13
 
 ### Added
