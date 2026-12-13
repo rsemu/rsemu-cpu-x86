@@ -1,31 +1,20 @@
 //! What a second core can see of a store that is still happening — and which
 //! threading mode it has to be running in to see it.
 //!
-//! # The two claims this file separates
+//! *Intel SDM* volume 3 §9.1.1 guarantees a naturally aligned doubleword
+//! load or store is atomic. Race a plain store against both a plain load
+//! and the read half of a `LOCK XADD` adding zero.
 //!
-//! `AddressSpace::bus_lock` makes a locked read-modify-write indivisible
-//! against *another locked one*, and `buslock`'s own "What it does not make
-//! atomic" says the residual out loud: a **plain** store by another observer
-//! can still land inside the window. That residual is stated there as a lost
-//! update, which is hard to catch — a lost update leaves a value that looks
-//! like a legal one. It has a second and much sharper form, and this file is
-//! the instrument for it.
+//! With `ram-wide`, the aligned dword load and store each use a single host
+//! access. A locked instruction also checks that its operand still matches
+//! before committing the write. Both readers must see one of the two values
+//! the writer stores. Run with `cargo test --features ram-wide --test
+//! smp_single_copy_atomicity` to check that contract.
 //!
-//! `RamStore` is a `Vec<AtomicU8>` and every access to it is a **byte loop**
-//! (`space::store`, "Ordering is `Relaxed` throughout … the store provides
-//! per-byte atomicity … and nothing more"). So a four-byte guest store is four
-//! independent byte stores, and a four-byte guest load that overlaps it reads a
-//! *mixture of the old and the new word*. All three architectures rsemu
-//! emulates forbid that outright — *Intel SDM* volume 3 §9.1.1 ("the processor
-//! guarantees that … reading or writing a doubleword aligned on a 32-bit
-//! boundary" is carried out atomically), ARM DDI 0487 B2.2.1 (single-copy
-//! atomicity for a naturally aligned access up to 64 bits), RISC-V
-//! Unprivileged ISA §1.4 for the same. A guest can therefore observe a value
-//! that never existed in memory.
-//!
-//! The two meet: a `LOCK XADD` whose read half comes back torn is the bus
-//! lock's residual, caught in the act. The plain store did not merely land
-//! *before* the locked write, it landed *between* the locked read's own bytes.
+//! Without `ram-wide`, four independent byte accesses can mix two stores.
+//! The bus lock serializes locked instructions against each other. A plain
+//! store bypasses it, so even a locked read can tear in this configuration.
+//! The counts below measure this limitation of the byte fallback.
 //!
 //! # The answer to "which mode"
 //!
@@ -47,12 +36,12 @@
 //! read-modify-write whose operand is **RAM** cannot: a RAM access dispatches
 //! to no device, so there is no place for a catch-up to happen.
 //!
-//! Under [`ThreadingMode::Parallel`] both are reachable and this file catches
-//! them. Under [`ThreadingMode::Accel`] the question does not arise: the host's
+//! Under [`ThreadingMode::Parallel`] the byte fallback can tear.
+//! Under [`ThreadingMode::Accel`] the question does not arise: the host's
 //! silicon performs the guest's accesses, so an accelerated SMP run is evidence
 //! about the host and not about this tree.
 //!
-//! # Measured
+//! # Measured without `ram-wide`
 //!
 //! Sixty thousand loads racing sixty thousand alternating stores, debug build,
 //! two host threads:
@@ -66,14 +55,9 @@
 //! taken sixty thousand times in that run — the lock was working, and a plain
 //! store went through it anyway, because a plain store does not ask.
 //!
-//! # Why the concurrent halves assert so little
-//!
-//! How many a run tears is a property of the host's scheduler, exactly as
-//! `x86_bus_lock.rs` says of its own control: on a machine that happens to run
-//! the two threads one after the other it tears none. So the concurrent tests
-//! assert only what is true on every host and print the count; the assertion
-//! with teeth is the deterministic one, and it is the claim that matters —
-//! **the mode whose state hash is a golden cannot observe either gap.**
+//! Overlap depends on host scheduling. Even byte-backed RAM may see zero
+//! tears if the host runs the two threads in sequence. Only the deterministic
+//! interleaving requires the reader to observe both programs' progress.
 //!
 //! # `std::thread` here rather than `core::sync::Pool`
 //!
@@ -320,7 +304,7 @@ fn concurrent(space: &Arc<AddressSpace>) -> Outcome {
     outcome(space)
 }
 
-/// The gate. One thread cannot tear a store, however finely it interleaves.
+/// One thread cannot tear a store, however finely it interleaves.
 #[test]
 fn instruction_boundary_interleaving_never_tears_a_plain_load() {
     let space = space(false);
@@ -359,51 +343,39 @@ fn instruction_boundary_interleaving_never_tears_a_locked_read() {
     );
 }
 
-/// Two host threads, plain against plain: single-copy atomicity is not kept.
-///
-/// The count is printed rather than asserted, for the reason the module
-/// documentation gives.
+fn check_reads(out: &Outcome) {
+    assert!(
+        out.torn + out.witnessed <= u64::from(N),
+        "a read cannot be both zero and torn"
+    );
+    if cfg!(feature = "ram-wide") {
+        assert_eq!(out.torn, 0, "an aligned dword read saw part of a store");
+    }
+}
+
+/// A plain dword load racing a plain store.
 #[test]
-fn concurrent_cores_may_tear_a_plain_aligned_load() {
+fn concurrent_plain_aligned_loads() {
     let space = space(false);
     let out = concurrent(&space);
     println!(
         "plain: {} torn of {N} loads, {} witnessed the other value",
         out.torn, out.witnessed
     );
-    assert!(
-        out.torn <= u64::from(N),
-        "a load cannot tear more often than it was executed"
-    );
+    check_reads(&out);
     assert_eq!(out.bus, 0, "and none of it took the bus");
 }
 
-/// Two host threads, plain against **locked**: the bus lock's residual, caught.
-///
-/// The lock was held — `bus` says so — and a plain store landed inside the
-/// window anyway, because a plain store does not ask for it.
-///
-/// Two closures are needed and only one of them is expensive, which is worth
-/// separating because they were run together once. Stopping a plain store from
-/// landing *between the read and the write* of a locked instruction would mean
-/// every store in the machine taking the bus lock, which is the cost the design
-/// exists to avoid (`buslock`, "What it does not make atomic"). Stopping it
-/// from landing *between the bytes of the read* needs nothing of the sort — it
-/// is `RamStore`'s byte loop, it costs one to three nanoseconds a store to
-/// remove, and `space::store`'s "What removing it would cost, measured" prices
-/// all three ways with the denominator to divide them by.
+/// A locked dword update racing a plain store that bypasses the bus lock.
 #[test]
-fn concurrent_cores_may_tear_the_read_half_of_a_locked_instruction() {
+fn concurrent_locked_aligned_reads() {
     let space = space(true);
     let out = concurrent(&space);
     println!(
         "locked: {} torn of {N} locked reads, {} witnessed the other value",
         out.torn, out.witnessed
     );
-    assert!(
-        out.torn <= u64::from(N),
-        "a read cannot tear more often than it was executed"
-    );
+    check_reads(&out);
     assert_eq!(
         out.bus,
         u64::from(N),
