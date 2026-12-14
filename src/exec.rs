@@ -5383,10 +5383,14 @@ impl<'a> Exec<'a> {
         } else {
             self.add(u64::from(al), operand, false, 1)
         };
+        // The 8086 and 8088 adjust AL and AH independently. Later parts
+        // adjust AX by 0x106 (Intel SDM vol. 2, AAA and AAS). Include the
+        // carry or borrow from the byte operation before replacing CF below.
+        let step = 1 + u8::from(self.variant().is_32bit() && self.flag(flags::CF));
         let ah = self.state.regs.byte(4);
         let ah = match (adjust, subtract) {
-            (true, false) => ah.wrapping_add(1),
-            (true, true) => ah.wrapping_sub(1),
+            (true, false) => ah.wrapping_add(step),
+            (true, true) => ah.wrapping_sub(step),
             (false, _) => ah,
         };
         // Only the low digit survives; the carry and auxiliary carry report

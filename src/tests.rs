@@ -678,6 +678,30 @@ fn the_decimal_adjust_threshold_moves_with_the_auxiliary_carry() {
 }
 
 #[test]
+fn ascii_adjust_propagates_the_low_byte_carry_only_on_later_parts() {
+    for cfg in [Config::I8086, Config::I8088, Config::I80386, Config::I80486] {
+        let m = Machine::new(cfg);
+        for (op, ax, af, early, later) in [
+            (0x37, 0x00fa, 0, 0x0100, 0x0200),
+            (0x3f, 0x0000, flags::AF, 0xff0a, 0xfe0a),
+        ] {
+            m.load(0, 0x100, &[op]);
+            m.set_regs(|r| {
+                r.rax = ax;
+                r.eflags = flags::ALWAYS_SET | af;
+            });
+            m.cpu.step();
+            let expected = if cfg.variant.is_32bit() { later } else { early };
+            assert_eq!(m.regs().rax, expected, "{} opcode {op:02x}", cfg.variant);
+            assert_eq!(
+                m.regs().eflags & (flags::CF | flags::AF),
+                flags::CF | flags::AF
+            );
+        }
+    }
+}
+
+#[test]
 fn an_unadjusted_ascii_add_still_sets_sign_zero_and_parity() {
     // `AAA` performs an 8-bit `AL + 0` when no adjustment is needed, which is
     // why the officially undefined sign, zero and parity results are those of
@@ -5206,6 +5230,58 @@ mod long_mode {
 
     fn pc64() -> Pc {
         Pc::new(Variant::X86_64)
+    }
+
+    #[test]
+    fn ascii_adjust_in_compatibility_mode_corrects_the_whole_word() {
+        let pc = pc64();
+        pc.start_protected();
+        pc.prepare_long();
+        // Keep the flat 32-bit CS while enabling IA-32e paging.
+        let mut sys = pc.cpu.sys();
+        sys.cr4 |= cr4::PAE;
+        sys.cr3 = la::PML4;
+        sys.efer |= efer::LME | efer::LMA;
+        sys.cr0 |= cr0::PG;
+        pc.cpu.set_sys(sys);
+        assert!(sys.long_mode() && !sys.sixty_four());
+
+        let mask = flags::AF | flags::CF;
+        for op in [0x37, 0x3f] {
+            pc.write(at::CODE0, &[op]);
+            for ah in [0u16, 0x5a, 0xff] {
+                for al in 0..=255 {
+                    let ax = (ah << 8) | al;
+                    for incoming in [0, flags::AF, flags::CF, mask] {
+                        let mut regs = pc.regs();
+                        regs.rip = at::CODE0;
+                        regs.rax = 0xdead_beef_1234_0000 | u64::from(ax);
+                        regs.eflags = flags::ALWAYS_SET | incoming;
+                        pc.cpu.set_regs(regs);
+                        pc.cpu.step();
+
+                        // Intel SDM vol. 2, AAA and AAS, Operation.
+                        let adjust = al & 15 > 9 || incoming & flags::AF != 0;
+                        let delta = if adjust { 0x106 } else { 0 };
+                        let result = if op == 0x37 {
+                            ax.wrapping_add(delta)
+                        } else {
+                            ax.wrapping_sub(delta)
+                        };
+                        let got = pc.regs();
+                        assert_eq!(got.rip, at::CODE0 + 1);
+                        assert_eq!(
+                            (got.rax, got.eflags & mask),
+                            (
+                                0xdead_beef_1234_0000 | u64::from(result & 0xff0f),
+                                if adjust { mask } else { 0 }
+                            ),
+                            "opcode {op:02x}, AX={ax:04x}, flags={incoming:02x}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Bring a core into 64-bit mode and run `code` there.

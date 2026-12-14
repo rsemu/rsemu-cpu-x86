@@ -80,10 +80,9 @@
 //!                      files (registers, memory and the operand bus trace)
 //! ```
 //!
-//! There is no hardware corpus for a 386, so this is the closest honest
-//! substitute for one: the 8088's vectors replayed on the later part, with
-//! every disagreement traced to a documented difference between them rather
-//! than waved away. [`DIFFERENCES_386`] is that list — seven categories, 72
+//! This second run replays the 8088 vectors on the later part. It normalizes
+//! the flags word and the extra carry or borrow into `AH` on `AAA` and `AAS`.
+//! [`DIFFERENCES_386`] lists the remaining differences — seven categories, 72
 //! opcode files — and an opcode failing outside it fails the test. What the
 //! second run gates is the 16-bit real-mode path of the 32-bit core, which is
 //! where a firmware image spends its first few million instructions.
@@ -713,6 +712,18 @@ fn run_file(path: &Path, cfg: Config, check_bus: bool) -> (usize, Vec<Failure>) 
         let mut want = regs_from(initial, &vector.expected.regs);
         if cfg.variant.is_32bit() {
             want.eflags = Regs::normalise_flags(cfg, want.eflags);
+            // SingleStepTests/80386 v1_ex_real_mode, 37 and 3F. Only AH
+            // differs when the 8088's byte correction wraps. Keep checking
+            // the captured AL, flags, memory and bus on those vectors too.
+            match vector.name.as_str() {
+                "aaa" if initial.byte(0) >= 0xfa => {
+                    want.set_byte(4, want.byte(4).wrapping_add(1));
+                }
+                "aas" if initial.byte(0) < 6 && initial.eflags & super::flags::AF != 0 => {
+                    want.set_byte(4, want.byte(4).wrapping_sub(1));
+                }
+                _ => {}
+            }
         }
         if got != want {
             detail.push_str(&format!("  regs want {want}\n       got  {got}\n"));
