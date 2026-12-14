@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.5](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.4...v0.4.5) - 2026-12-14
+
+### Fixed
+
+- *(cpu-x86)* propagate AL carry and borrow into AH for AAA and AAS
 ## [0.4.4](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.3...v0.4.4) - 2026-12-13
 
 ### Other
