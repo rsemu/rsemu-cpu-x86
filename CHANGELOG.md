@@ -10,6 +10,12 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.6](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.5...v0.4.6) - 2026-12-14
+
+### Fixed
+
+- *(cpu-x86)* report x87 arithmetic rounding in C1
+- *(cpu-x86)* fault on invalid LOCK operands and reserved SIMD prefixes
 ## [0.4.5](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.4...v0.4.5) - 2026-12-14
 
 ### Fixed
