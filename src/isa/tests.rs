@@ -322,6 +322,48 @@ fn decode64(bytes: &[u8]) -> Fields {
 }
 
 #[test]
+fn lock_requires_a_memory_destination_on_a_lockable_instruction() {
+    for bytes in [
+        &[0xf0, 0x11, 0x08][..],      // adc [rax], ecx
+        &[0xf0, 0x83, 0x00, 1],       // add dword [rax], 1
+        &[0xf0, 0xf7, 0x18],          // neg dword [rax]
+        &[0xf0, 0x0f, 0xba, 0x38, 4], // btc dword [rax], 4
+        &[0xf0, 0x0f, 0xc7, 0x08],    // cmpxchg8b [rax]
+        &[0xf0, 0x87, 0x08],          // xchg [rax], ecx
+    ] {
+        assert_ne!(decode64(bytes).insn.op, Op::UD, "{bytes:02x?}");
+        assert_ne!(decode32(bytes).insn.op, Op::UD, "{bytes:02x?}");
+    }
+    for bytes in [
+        &[0xf0, 0x13, 0x08][..],      // adc ecx, [rax]
+        &[0xf0, 0x83, 0x38, 1],       // cmp dword [rax], 1
+        &[0xf0, 0x0f, 0xba, 0x20, 4], // bt dword [rax], 4
+        &[0xf0, 0x87, 0xc8],          // xchg eax, ecx
+    ] {
+        assert_eq!(decode64(bytes).insn.op, Op::UD, "{bytes:02x?}");
+        assert_eq!(decode32(bytes).insn.op, Op::UD, "{bytes:02x?}");
+    }
+}
+
+#[test]
+fn unassigned_simd_prefixes_do_not_inherit_the_packed_single_row() {
+    for op in [
+        0x14, 0x15, 0x28, 0x29, 0x2e, 0x2f, 0x50, 0x54, 0x55, 0x56, 0x57, 0xc6,
+    ] {
+        for prefix in [Mandatory::PF2, Mandatory::PF3] {
+            assert_eq!(decode_0f_as(prefix, op).op, Op::UD, "{prefix:?} {op:02x}");
+        }
+        for prefix in [Mandatory::None, Mandatory::P66] {
+            assert_ne!(decode_0f_as(prefix, op).op, Op::UD, "{prefix:?} {op:02x}");
+        }
+    }
+    assert_eq!(decode64(&[0xf3, 0x0f, 0x16, 0xc1]).insn.op, Op::MOVSHDUP);
+    assert_eq!(decode64(&[0xf2, 0x0f, 0x16, 0xc1]).insn.op, Op::UD);
+    assert_eq!(decode64(&[0xf2, 0x0f, 0x58, 0xc1]).insn.op, Op::ADDSD);
+    assert_eq!(decode64(&[0xf3, 0x0f, 0x58, 0xc1]).insn.op, Op::ADDSS);
+}
+
+#[test]
 fn the_bmi_rows_share_their_cells_with_the_legacy_ones_by_encoding() {
     // `0F 38 F0`/`F1` are `MOVBE` and, with `F2`, `CRC32`; the cells
     // beside them are BMI's, VEX-only — and neither kind is reachable

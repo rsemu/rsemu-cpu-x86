@@ -3514,22 +3514,12 @@ impl<'a> Exec<'a> {
 
     /// Whether this instruction asserts `LOCK#`.
     ///
-    /// Two sources, both *Intel SDM* volume 2:
-    ///
-    /// * an explicit `F0` prefix — or `F1`, which drives the same pin because
-    ///   bit 0 is not decoded; and
-    /// * `XCHG` with a memory operand, which is locked **implicitly**, prefix
-    ///   or not. It is the only instruction that is.
-    ///
-    /// A memory operand in both cases: without one there is no bus
-    /// transaction to make indivisible. The rule is deliberately coarser than
-    /// the architecture's list of lockable opcodes — `LOCK MOV [m], r` takes
-    /// the bus here where hardware raises `#UD` — because over-approximating
-    /// costs a mutex on an instruction a real guest does not emit, while the
-    /// exact table would have to be maintained against the `#UD` this core
-    /// does not raise anyway (see `cpu::x86`'s "What is not modelled").
+    /// The decoder has already rejected invalid LOCK prefixes on the
+    /// 386 and later. Even a faulting encoding can have a memory ModRM.
+    /// An exchange with memory takes the lock implicitly.
     fn locks_the_bus(f: &Fields) -> bool {
-        f.modrm.is_some_and(|m| !m.is_register()) && (f.lock || f.insn.op == Op::XCHG)
+        f.modrm.is_some_and(|m| !m.is_register())
+            && (f.insn.op == Op::XCHG || (f.lock && f.insn.op != Op::UD))
     }
 
     /// Compute the memory operand's address once, before execution.

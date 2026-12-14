@@ -96,6 +96,47 @@ fn reach_64(pc: &Pc) {
     panic!("never reached 64-bit mode");
 }
 
+#[test]
+fn invalid_lock_and_simd_prefixes_fault_before_any_effect_at_cpl3() {
+    let pc = long64(Features::X86_64_V3, Engine::Interp, &[]);
+    reach_64(&pc);
+    let mut sys = pc.cpu.sys();
+    let cs = sys.seg_mut(isa::seg::CS);
+    cs.ar |= ar::DPL;
+    cs.selector |= 3;
+    let mut regs = pc.regs();
+    regs.cs = cs.selector;
+    regs.rax = la::MARK;
+    regs.rcx = 1;
+    regs.r[1] = 2;
+    pc.cpu.set_sys(sys);
+    pc.cpu.set_exit_mask(ExitMask::USER);
+    let sse = pc.cpu.sse();
+    let space = pc.cpu.space().unwrap();
+    let taken = space.bus_lock().taken();
+    for code in [
+        &[0x66, 0xf0, 0x44, 0x11, 0xc9][..], // lock adc cx, r9w
+        &[0xf0, 0x13, 0x08],                 // lock adc ecx, [rax]
+        &[0xf0, 0x89, 0x08],                 // lock mov [rax], ecx
+        &[0xf0, 0x90],                       // lock nop
+        &[0xf2, 0x0f, 0x14, 0xce],
+        &[0xf2, 0x0f, 0x15, 0xd7],
+        &[0xf3, 0x0f, 0xc6, 0xed, 0xa1],
+    ] {
+        pc.write(la::CODE64, code);
+        pc.cpu.set_regs(regs);
+        let (_, fault) = pc.cpu.step_to_exit();
+        let fault = fault.unwrap_or_else(|| panic!("{code:02x?} did not fault"));
+        assert_eq!(fault.reason, ExitReason::FAULT);
+        assert_eq!(FaultDetail::from_detail(fault.detail).vector, UD as u8);
+        assert_eq!(fault.pc, la::CODE64);
+        assert_eq!(pc.regs(), regs);
+        assert_eq!(pc.cpu.sse(), sse);
+        assert_eq!(space.bus_lock().taken(), taken);
+        assert_eq!(pc.read32(la::MARK), 0);
+    }
+}
+
 // ---- Group 15 under a mandatory prefix --------------------------------------
 
 /// The decode of every group-15 form with each prefix, against what an

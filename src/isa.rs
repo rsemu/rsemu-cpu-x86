@@ -4380,18 +4380,14 @@ const SECONDARY: ([Insn; 256], [bool; 256]) = opmap! {
     0x2d CVTPS2PI  Pq  Wq  None   Documented;
 };
 
-/// [`SECONDARY`] with every MMX row taken out: the base the three
-/// mandatory-prefix maps are deltas on.
-///
-/// A mandatory prefix in front of an MMX opcode is either a *different*
-/// instruction, which that prefix's map lists (`66 0F FC` is `PADDB xmm`), or
-/// no instruction at all — never the MMX one with the prefix ignored. Before
-/// MMX was here every one of these rows was unassigned, so this keeps every
-/// prefixed encoding the maps do not list exactly as it was: `#UD`.
-const fn without_mmx(mut t: [Insn; 256]) -> [Insn; 256] {
+/// The common base of the mandatory-prefix maps. Integer rows such as
+/// MOVZX can still take an operand-size override. MMX and SSE rows use
+/// the prefix to select a distinct instruction (Intel SDM vol. 2, App. A,
+/// Table A-3). A missing entry in that column must decode as `#UD`.
+const fn without_mmx_and_sse(mut t: [Insn; 256]) -> [Insn; 256] {
     let mut i = 0;
     while i < 256 {
-        if t[i].is_mmx() {
+        if t[i].is_mmx() || t[i].op.is_sse() {
             t[i] = UNASSIGNED;
         }
         i += 1;
@@ -4415,7 +4411,7 @@ pub static LISTED_0F: [bool; 256] = SECONDARY.1;
 /// the opcode — Intel calls it a **mandatory prefix** (*SDM* volume 2 §2.1.1)
 /// — so the effective operand size means nothing to it.
 const SECONDARY_66: ([Insn; 256], [bool; 256]) = opmap! {
-    base without_mmx(SECONDARY.0);
+    base without_mmx_and_sse(SECONDARY.0);
 
     0x10 MOVUPD   Vx Wx None   Documented | Plain Any;
     0x11 MOVUPD   Wx Vx None   Documented | Plain Any;
@@ -4553,7 +4549,7 @@ pub static CHANGED_0F_66: [bool; 256] = SECONDARY_66.1;
 
 /// The two-byte map as an `F3` prefix decodes it: the scalar-single half.
 const SECONDARY_F3: ([Insn; 256], [bool; 256]) = opmap! {
-    base without_mmx(SECONDARY.0);
+    base without_mmx_and_sse(SECONDARY.0);
 
     0x10 MOVSS     Vx Wd None Documented | NdsReg Ignored;
     0x11 MOVSS     Wd Vx None Documented | NdsReg Ignored;
@@ -4611,7 +4607,7 @@ pub static CHANGED_0F_F3: [bool; 256] = SECONDARY_F3.1;
 
 /// The two-byte map as an `F2` prefix decodes it: the scalar-double half.
 const SECONDARY_F2: ([Insn; 256], [bool; 256]) = opmap! {
-    base without_mmx(SECONDARY.0);
+    base without_mmx_and_sse(SECONDARY.0);
 
     0x10 MOVSD     Vx Wq None Documented | NdsReg Ignored;
     0x11 MOVSD     Wq Vx None Documented | NdsReg Ignored;
@@ -6411,6 +6407,35 @@ pub struct VexPrefix {
 }
 
 impl Fields {
+    /// Intel SDM vol. 2, LOCK. Check the resolved group member and
+    /// operand direction. For example, ADC can read memory into a register
+    /// or update memory, and only the latter permits LOCK.
+    fn lockable(&self) -> bool {
+        self.modrm.is_some_and(|m| !m.is_register())
+            && matches!(self.insn.dst, Arg::Eb | Arg::Ev | Arg::M)
+            && matches!(
+                self.insn.op,
+                Op::ADD
+                    | Op::ADC
+                    | Op::AND
+                    | Op::BTC
+                    | Op::BTR
+                    | Op::BTS
+                    | Op::CMPXCHG
+                    | Op::CMPXCHG8B
+                    | Op::DEC
+                    | Op::INC
+                    | Op::NEG
+                    | Op::NOT
+                    | Op::OR
+                    | Op::SBB
+                    | Op::SUB
+                    | Op::XOR
+                    | Op::XADD
+                    | Op::XCHG
+            )
+    }
+
     /// The immediate as a 16-bit value, sign-extended where the encoding says
     /// so.
     #[inline]
@@ -7054,6 +7079,10 @@ where
             f.imm2 = value;
             slot = 2;
         }
+    }
+    // The 8086 and 8088 assert the pin without checking the opcode.
+    if f.lock && matches!(map, Gen::I386) && !f.lockable() {
+        f.insn = UNASSIGNED;
     }
     f
 }

@@ -284,12 +284,10 @@
 //!   locked write still leaves through `SpaceView::write_span`, so it breaks a
 //!   sibling's reservation on the way past.
 //!
-//!   The invalid-opcode exception a `LOCK` on a non-lockable instruction
-//!   should raise is a second, separate gap and is not enforced. It is not the
-//!   same defect — it is an exception this core fails to *raise*, not an
-//!   atomic it fails to keep — and it needs the architecture's per-opcode
-//!   lockable list plus the destination-must-be-memory rule, on a core that
-//!   also has to be an 8086, where `#UD` does not exist at all.
+//!   On the 386 and later the decoder rejects `LOCK` unless the resolved
+//!   operation supports locking and its destination is memory. An invalid
+//!   prefix raises `#UD` before a bus transaction. The 8086 and 8088 accept
+//!   the prefix without checking the operation.
 //!
 //! [`AddressSpace::bus_lock`]: rsemu_core::space::AddressSpace::bus_lock
 //! - **The accessed bit** is set when a selector is loaded by `MOV Sreg` or by
