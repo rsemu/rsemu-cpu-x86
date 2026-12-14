@@ -22,9 +22,10 @@
 //!
 //! # What an unmasked exception does
 //!
-//! It does *not* write the destination. Both units record the exception and
-//! leave the result where it was, so the handler sees the operands
-//! (§8.5.1 and §11.5.3). x87 then defers: `ES` and `B` go up and the fault
+//! An invalid operation leaves the operands for the handler (§8.5.1 and
+//! §11.5.3). A precision exception alone on x87 basic arithmetic still
+//! writes the rounded result, updates `C1` and completes any pop (§8.5.6).
+//! x87 then defers the exception. `ES` and `B` go up and the fault
 //! waits for the next floating-point instruction. SSE raises `#XM` on the
 //! spot, and only if `CR4.OSXMMEXCPT` says the operating system installed a
 //! handler for it — otherwise it is `#UD`, which is Intel's way of making a
@@ -38,8 +39,8 @@
 //! every part, and the same bits on every host. Precision control does not
 //! apply to them — it governs a closed list of instructions (*Intel SDM*
 //! volume 1 §8.1.5.2) — so they always round to 64 bits, in the direction
-//! `RC` names. They are the one place `C1` reports "rounded up", because the
-//! elementary-function layer knows which way it rounded.
+//! `RC` names. Like the basic arithmetic they report an increase in
+//! magnitude through `C1`.
 //!
 //! Three choices the manual leaves open, made here and recorded:
 //!
@@ -54,11 +55,6 @@
 //!
 //! # What is deliberately not here
 //!
-//! * **`C1`'s "the result was rounded up" meaning for the basic arithmetic.**
-//!   `float`'s kernel rounds once and reports the exceptions, not the
-//!   direction it moved, so `C1` is cleared after an arithmetic instruction
-//!   rather than set from the rounding. Its other meaning — the direction of
-//!   a stack fault — *is* modelled, because that one is load-bearing.
 //! * **The real-address-mode `FNSTENV` image.** The four layouts differ only
 //!   in how the instruction and data pointers are packed; the control, status
 //!   and tag words are at the same offsets in all four, and those are what
@@ -72,8 +68,8 @@
 //! consulted (`CLAUDE.md`, provenance).
 
 use rsemu_core::sync;
-use rsemu_float::elementary::{self, Elementary};
-use rsemu_float::x87::{self as f80, F80, Precision};
+use rsemu_float::elementary;
+use rsemu_float::x87::{self as f80, F80, Precision, RoundedResult, rounded};
 use rsemu_float::{B32, B64, Category, Env, Flags, Round, binary};
 
 use super::exec::{Ex, Exec, Fault, VEC_MF, VEC_NM, VEC_UD, VEC_XM};
@@ -383,7 +379,7 @@ impl Exec<'_> {
                     return Ok(());
                 };
                 let r = elementary::exp2m1(a, Precision::Extended, env);
-                self.x87_finish_rounded(0, r, false)
+                self.x87_finish_elementary(0, r, false)
             }
             Op::FPATAN | Op::FYL2X | Op::FYL2XP1 => self.x87_dyadic(op),
             Op::FXCH => self.x87_exchange(f),
@@ -412,14 +408,14 @@ impl Exec<'_> {
             Op::FIADD | Op::FISUB | Op::FISUBR | Op::FIMUL | Op::FIDIV | Op::FIDIVR => {
                 self.x87_arith_int(f, op)
             }
-            Op::FSQRT => self.x87_unary(f80::sqrt),
+            Op::FSQRT => self.x87_unary(|v, pc, env| rounded::sqrt_to(v, pc.spec(), env)),
             // `FRNDINT` discards the precision control, and `FSCALE` below
             // does too. That is not an omission: *Intel SDM* volume 1 §8.1.5.2
             // gives a **closed** list of the instructions `PC` affects — the
             // add, subtract, multiply and divide families and `FSQRT` — and
             // neither of these is on it. Rounding to an integer is not a
             // precision-control operation to begin with.
-            Op::FRNDINT => self.x87_unary(|v, _pc, env| f80::round_to_integral(v, env)),
+            Op::FRNDINT => self.x87_unary(|v, _pc, env| rounded::round_to_integral(v, env)),
             Op::FSCALE => self.x87_scale(),
             Op::FXTRACT => self.x87_extract(),
             Op::FPREM | Op::FPREM1 => self.x87_remainder(op == Op::FPREM1),
@@ -797,8 +793,8 @@ impl Exec<'_> {
         }
         let pc = Precision::Extended;
         match op {
-            Op::FSIN => self.x87_finish_rounded(0, elementary::sin(a, pc, env), false),
-            Op::FCOS => self.x87_finish_rounded(0, elementary::cos(a, pc, env), false),
+            Op::FSIN => self.x87_finish_elementary(0, elementary::sin(a, pc, env), false),
+            Op::FCOS => self.x87_finish_elementary(0, elementary::cos(a, pc, env), false),
             Op::FPTAN => {
                 let t = elementary::tan(a, pc, env);
                 if self.state.x87.raise(t.flags) {
@@ -845,7 +841,7 @@ impl Exec<'_> {
             Op::FYL2X => elementary::y_log2_x(y, x, pc, env),
             _ => elementary::y_log2_1p_x(y, x, pc, env),
         };
-        self.x87_finish_rounded(1, r, true)
+        self.x87_finish_elementary(1, r, true)
     }
 
     /// Set or clear `C1`.
@@ -857,12 +853,28 @@ impl Exec<'_> {
         }
     }
 
-    /// [`Self::x87_finish`] for a result that knows which way it was rounded,
-    /// which `C1` then reports.
-    fn x87_finish_rounded(&mut self, dest: u8, r: Elementary, pop: bool) -> Ex<()> {
+    /// Complete an elementary function with one result.
+    fn x87_finish_elementary(&mut self, dest: u8, r: RoundedResult, pop: bool) -> Ex<()> {
         if self.state.x87.raise(r.flags) {
             return Ok(());
         }
+        self.x87_write_rounded(dest, r, pop)
+    }
+
+    /// An unmasked precision exception alone delivers the rounded result
+    /// before the pending fault (Intel SDM vol. 1 §8.5.6).
+    fn x87_finish(&mut self, dest: u8, r: RoundedResult, pop: bool) -> Ex<()> {
+        if self.state.x87.raise(r.flags)
+            && r.flags.to_x87_status() as u16 & self.state.x87.unmasked() != sw::PE
+        {
+            return Ok(());
+        }
+        self.x87_write_rounded(dest, r, pop)
+    }
+
+    /// C1 belongs to this rounding decision, even if PE was already set.
+    /// For negative results it also indicates an increase in magnitude.
+    fn x87_write_rounded(&mut self, dest: u8, r: RoundedResult, pop: bool) -> Ex<()> {
         self.set_c1(r.rounded_up);
         self.state.x87.set(dest, r.value);
         if pop {
@@ -973,15 +985,21 @@ impl Exec<'_> {
             }
             return Ok(());
         };
-        let (value, fl) = match op {
-            Op::FADD => f80::add(a, b, pc, env),
-            Op::FSUB => f80::sub(a, b, pc, env),
-            Op::FSUBR => f80::sub(b, a, pc, env),
-            Op::FMUL => f80::mul(a, b, pc, env),
-            Op::FDIV => f80::div(a, b, pc, env),
-            _ => f80::div(b, a, pc, env),
-        };
-        self.x87_finish(dst_index, value, fl, pop)
+        self.x87_finish(dst_index, Self::x87_binary(op, a, b, pc, env), pop)
+    }
+
+    /// Integer operands have already been widened exactly. Every form
+    /// takes the same precision and reports the same rounding decision.
+    fn x87_binary(op: Op, a: F80, b: F80, pc: Precision, env: Env) -> RoundedResult {
+        let spec = pc.spec();
+        match op {
+            Op::FADD | Op::FIADD => rounded::add_to(a, b, spec, env),
+            Op::FSUB | Op::FISUB => rounded::sub_to(a, b, spec, env),
+            Op::FSUBR | Op::FISUBR => rounded::sub_to(b, a, spec, env),
+            Op::FMUL | Op::FIMUL => rounded::mul_to(a, b, spec, env),
+            Op::FDIV | Op::FIDIV => rounded::div_to(a, b, spec, env),
+            _ => rounded::div_to(b, a, spec, env),
+        }
     }
 
     /// The integer-source arithmetic: `FIADD` and its five siblings.
@@ -1001,19 +1019,11 @@ impl Exec<'_> {
             }
             return Ok(());
         };
-        let (value, fl) = match op {
-            Op::FIADD => f80::add(a, b, pc, env),
-            Op::FISUB => f80::sub(a, b, pc, env),
-            Op::FISUBR => f80::sub(b, a, pc, env),
-            Op::FIMUL => f80::mul(a, b, pc, env),
-            Op::FIDIV => f80::div(a, b, pc, env),
-            _ => f80::div(b, a, pc, env),
-        };
-        self.x87_finish(0, value, fl, false)
+        self.x87_finish(0, Self::x87_binary(op, a, b, pc, env), false)
     }
 
     /// A one-operand operation on `ST(0)`.
-    fn x87_unary(&mut self, op: fn(F80, Precision, Env) -> (F80, Flags)) -> Ex<()> {
+    fn x87_unary(&mut self, op: fn(F80, Precision, Env) -> RoundedResult) -> Ex<()> {
         let (env, pc) = self.x87_env();
         let (a, may_write) = self.x87_st(0);
         let Some(a) = a else {
@@ -1022,13 +1032,12 @@ impl Exec<'_> {
             }
             return Ok(());
         };
-        let (value, fl) = op(a, pc, env);
-        self.x87_finish(0, value, fl, false)
+        self.x87_finish(0, op(a, pc, env), false)
     }
 
     /// `FSCALE`: `ST(0) * 2^trunc(ST(1))`.
     fn x87_scale(&mut self) -> Ex<()> {
-        let (env, pc) = self.x87_env();
+        let env = self.state.x87.env();
         let (a, aw) = self.x87_st(0);
         let (b, bw) = self.x87_st(1);
         let (Some(a), Some(b)) = (a, b) else {
@@ -1037,23 +1046,26 @@ impl Exec<'_> {
             }
             return Ok(());
         };
-        // A NaN scale factor propagates, and `scale` cannot see that because
-        // it takes an integer. Borrowing the multiply's NaN rules is not a
-        // shortcut: `FSCALE` *is* a multiplication by a power of two, so the
-        // rule for which of two NaNs survives is the same one.
-        if matches!(
-            f80::classify(b),
+        // An infinite exponent gives an exact multiplier of +∞ or +0.
+        // The product handles 0 × ∞ and propagates NaNs per the FSCALE
+        // results table (Intel SDM vol. 2). A huge *finite* exponent
+        // instead goes through scaling, so overflow can raise PE and C1.
+        let multiplier = match f80::classify(b) {
             f80::X87Class::Unsupported
-                | f80::X87Class::Ieee(Category::SignalingNan | Category::QuietNan)
-        ) {
-            let (value, fl) = f80::mul(a, b, pc, env);
-            return self.x87_finish(0, value, fl, false);
+            | f80::X87Class::Ieee(
+                Category::SignalingNan | Category::QuietNan | Category::PositiveInfinity,
+            ) => Some(b),
+            f80::X87Class::Ieee(Category::NegativeInfinity) => Some(F80::ZERO),
+            _ => None,
+        };
+        if let Some(m) = multiplier {
+            return self.x87_finish(0, rounded::mul_to(a, m, F80::SPEC, env), false);
         }
         // The scale factor is *truncated*, whatever `RC` says: `FSCALE`'s
         // definition names the integer part rather than the rounded value.
         let trunc = env.round(Round::TowardZero);
         let (by, fl) = f80::to_signed(b, 64, trunc);
-        // An infinite or out-of-range factor saturates far outside the
+        // An out-of-range finite factor saturates far outside the
         // exponent range, so `scale` delivers the right infinity or zero
         // rather than a wrapped exponent. `to_signed`'s out-of-range answer is
         // the integer indefinite, whose sign says nothing about the operand's,
@@ -1067,8 +1079,19 @@ impl Exec<'_> {
         } else {
             by
         };
-        let (value, fl) = f80::scale(a, by, env);
-        self.x87_finish(0, value, fl, false)
+        let mut r = rounded::scale(a, by, env);
+        // Truncation loses the operand exception for a denormal (including
+        // a pseudo-denormal). As with other arithmetic, NaNs suppress DE.
+        if b.exp_field() == 0
+            && b.sig != 0
+            && !matches!(
+                f80::classify(r.value),
+                f80::X87Class::Ieee(Category::QuietNan)
+            )
+        {
+            r.flags |= Flags::DENORMAL;
+        }
+        self.x87_finish(0, r, false)
     }
 
     /// `FXTRACT`: the exponent replaces `ST(0)`, and the significand is pushed
@@ -1118,24 +1141,6 @@ impl Exec<'_> {
             !r.incomplete && q & 2 != 0,
         );
         self.state.x87.set(0, r.value);
-        Ok(())
-    }
-
-    /// Record a result: the flags first, then the write, then the pop.
-    fn x87_finish(&mut self, dest: u8, value: F80, flags: Flags, pop: bool) -> Ex<()> {
-        if self.state.x87.raise(flags) {
-            // An unmasked exception leaves the destination and the stack
-            // exactly as the handler needs to see them.
-            return Ok(());
-        }
-        // `C1` would say "the result was rounded up" on hardware; the kernel
-        // does not report the direction, so it is cleared. The module
-        // documentation says so rather than leaving it to be discovered.
-        self.state.x87.status &= !sw::C1;
-        self.state.x87.set(dest, value);
-        if pop {
-            self.state.x87.pop();
-        }
         Ok(())
     }
 
