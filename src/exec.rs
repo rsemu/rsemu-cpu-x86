@@ -109,6 +109,10 @@ use super::paging::{self, Tlb};
 use super::prot::{self, Sys, cr0, dr6, dr7};
 use super::{Config, Lines, Regs, Variant, flags, linear};
 
+pub(crate) mod observe;
+
+use observe::Observing;
+
 /// Clocks the reset sequence spends before the first fetch.
 const RESET_CLOCKS: u32 = 7;
 
@@ -1146,6 +1150,11 @@ pub(super) struct Exec<'a> {
     /// This step ended a repeated string instruction part-way, with `RIP`
     /// back on its prefix to resume it ([`Exec::string`]).
     rep_suspended: bool,
+    /// The access watch a consumer attached (`core::exec::observe`), or
+    /// `None` when there is none — which is the common case and the whole of
+    /// its cost: [`Exec::read_mem`] and [`Exec::write_mem`] test this once
+    /// and go on. See [`observe`].
+    observe: Option<&'a mut Observing>,
 }
 
 /// Where this core publishes its position (`core::sched::TickCursor`), and
@@ -1277,6 +1286,7 @@ impl<'a> Exec<'a> {
             lock_watch: None,
             db_hits: 0,
             rep_suspended: false,
+            observe: None,
         }
     }
 
@@ -1709,6 +1719,19 @@ impl<'a> Exec<'a> {
     /// Returns the clocks charged — zero only when the CPU is halted with
     /// nothing pending, which the caller must notice rather than spin on.
     pub(super) fn step(&mut self) -> u64 {
+        let used = self.step_unobserved();
+        // An observer that asked the core to stop gets its exit here, where
+        // the instruction is complete whichever way it left.
+        if self.observe.is_some() {
+            self.observe_finish();
+        }
+        used
+    }
+
+    /// [`Exec::step`], short of raising the exit an access observer asked
+    /// for.
+    #[inline(always)]
+    fn step_unobserved(&mut self) -> u64 {
         if self.state.reset_pending {
             self.reset_sequence();
             return self.used;
@@ -1757,6 +1780,7 @@ impl<'a> Exec<'a> {
                 self.state.halted = false;
                 self.charge(Op::INT.clocks());
                 self.entry = self.state.regs;
+                self.observe_interrupted();
                 self.deliver_from(Fault::bare(VEC_NMI), Origin::Nmi);
                 return self.used;
             }
@@ -1772,6 +1796,7 @@ impl<'a> Exec<'a> {
                 // the pin by hand sets.
                 let vector = self.lines.acknowledge();
                 self.entry = self.state.regs;
+                self.observe_interrupted();
                 self.deliver_from(Fault::bare(vector), Origin::External);
                 return self.used;
             }
@@ -1805,6 +1830,11 @@ impl<'a> Exec<'a> {
         let trap = self.flag(flags::TF) && !shadow;
         self.state.int_shadow = false;
         if let Err(fault) = self.instruction() {
+            // A stop an observer asked for is dropped with the instruction
+            // that did not complete (`core::exec::observe::Verdict::Stop`).
+            if self.observe.is_some() {
+                self.observe_abandon();
+            }
             if self.exits(ExitReason::FAULT) {
                 self.fault_exit(fault, self.insn_len);
                 return self.used;
@@ -1854,6 +1884,11 @@ impl<'a> Exec<'a> {
         // An instruction that left the core is the host's to finish, single
         // step included.
         if debug != 0 && self.exit.is_none() {
+            // The trap is how this instruction ends, so a stop an observer
+            // asked for during it is dropped, as it is for a fault.
+            if self.observe.is_some() {
+                self.observe_abandon();
+            }
             self.debug_trap(debug);
         }
         self.used
@@ -2392,6 +2427,9 @@ impl<'a> Exec<'a> {
     /// left is inlined here, once, where every operand comes through. The
     /// steps and their order are the ones those five functions made.
     pub(super) fn read_mem(&mut self, sr: u8, offset: u64, size: u8) -> Ex<u64> {
+        if self.observe.is_some() {
+            return self.read_mem_observed(sr, offset, size);
+        }
         if self.legacy() {
             return Ok(self.read_mem_legacy(sr, offset, size));
         }
@@ -2416,6 +2454,9 @@ impl<'a> Exec<'a> {
     /// Write `size` bytes to `sr:offset`. See [`Exec::read_mem`] for why the
     /// common store is one body.
     pub(super) fn write_mem(&mut self, sr: u8, offset: u64, size: u8, value: u64) -> Ex<()> {
+        if self.observe.is_some() {
+            return self.write_mem_observed(sr, offset, size, value);
+        }
         if self.legacy() {
             self.write_mem_legacy(sr, offset, size, value);
             return Ok(());
@@ -2469,9 +2510,9 @@ impl<'a> Exec<'a> {
 
     /// Read `size` bytes from a linear address, splitting the access if it
     /// straddles a page boundary.
-    // Only the translated engines call this; the interpreter's operand
-    // paths use the inlined body directly.
-    #[cfg(feature = "cpu-x86-lift")]
+    // The translated engines call this, and the observed operand path
+    // ([`observe`]); the interpreter's unobserved one uses the inlined body
+    // directly.
     pub(super) fn linear_read(&mut self, lin: u64, size: u8) -> Ex<u64> {
         self.linear_read_inline(lin, size)
     }
@@ -2543,9 +2584,9 @@ impl<'a> Exec<'a> {
     /// writing either byte, so a fault on the second page does not leave the
     /// first half written. That is what the architecture guarantees and what a
     /// naive byte loop gets wrong.
-    // Only the translated engines call this; the interpreter's operand
-    // paths use the inlined body directly.
-    #[cfg(feature = "cpu-x86-lift")]
+    // The translated engines call this, and the observed operand path
+    // ([`observe`]); the interpreter's unobserved one uses the inlined body
+    // directly.
     pub(super) fn linear_write(&mut self, lin: u64, size: u8, value: u64) -> Ex<()> {
         self.linear_write_inline(lin, size, value)
     }
@@ -3333,6 +3374,12 @@ impl<'a> Exec<'a> {
                 self.lock_watch = Some(LockWatch::default());
                 let done = self.execute(fields, plan);
                 let lost = self.lock_watch.take().is_some_and(|w| w.lost);
+                // The accesses of a locked instruction are shown to an
+                // observer once it is known to have happened, and those of
+                // an attempt that is about to be made again never are.
+                if self.observe.is_some() {
+                    self.observe_locked(lost && done.is_ok());
+                }
                 if !lost || done.is_err() {
                     return done;
                 }
@@ -3999,8 +4046,13 @@ impl<'a> Exec<'a> {
                     self.state.regs.write(0, size, false, dst);
                     // A failed `CMPXCHG` still writes the destination back, so
                     // a locked read-modify-write on the bus looks the same
-                    // either way.
-                    self.write_arg(f, insn.dst, size, dst)?;
+                    // either way. An access observer is not shown it: a
+                    // compare-and-exchange that does not match reports its
+                    // load and no store (`core::exec::observe`).
+                    self.observe_mute(true);
+                    let written = self.write_arg(f, insn.dst, size, dst);
+                    self.observe_mute(false);
+                    written?;
                 }
             }
             Op::BSWAP => {
@@ -4523,9 +4575,13 @@ impl<'a> Exec<'a> {
             return Ok((f.imm_sized(), f.imm_seg()));
         }
         let (sr, off) = self.ea();
-        let offset = self.read_mem(sr, off, f.opsize)?;
-        let selector = self.read_mem(sr, off.wrapping_add(u64::from(f.opsize)), 2)?;
-        Ok((offset, selector as u16))
+        let size = f.opsize;
+        // One operand, an `m16:16`, `m16:32` or `m16:64`, in two transfers.
+        self.grouped(|this| {
+            let offset = this.read_mem(sr, off, size)?;
+            let selector = this.read_mem(sr, off.wrapping_add(u64::from(size)), 2)?;
+            Ok((offset, selector as u16))
+        })
     }
 
     /// The target of a relative jump: the address of the *next* instruction
@@ -5447,6 +5503,9 @@ impl<'a> Exec<'a> {
             if self.lines.nmi_pending()
                 || (self.flag(flags::IF) && self.lines.intr_pending())
                 || done >= REP_SLICE
+                // An access observer asked the core to stop: this boundary
+                // is where a repeat can, with the rest of it still to run.
+                || self.observe_stopping()
             {
                 self.state.regs.rip = self.start_ip;
                 self.state.queue.flush();
@@ -5593,8 +5652,11 @@ impl<'a> Exec<'a> {
     fn load_far_pointer(&mut self, f: &Fields) -> Ex<()> {
         let size = f.opsize;
         let (sr, off) = self.ea();
-        let offset = self.read_mem(sr, off, size)?;
-        let selector = self.read_mem(sr, off.wrapping_add(u64::from(size)), 2)? as u16;
+        let (offset, selector) = self.grouped(|this| {
+            let offset = this.read_mem(sr, off, size)?;
+            let selector = this.read_mem(sr, off.wrapping_add(u64::from(size)), 2)? as u16;
+            Ok((offset, selector))
+        })?;
         let target = match f.insn.op {
             Op::LES => seg::ES,
             Op::LDS => seg::DS,

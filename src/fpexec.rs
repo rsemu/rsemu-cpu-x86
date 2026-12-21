@@ -278,28 +278,36 @@ impl Exec<'_> {
 
     /// Read the ten bytes of an `m80fp`.
     fn read_f80(&mut self, sr: u8, off: u64) -> Ex<F80> {
-        let lo = self.read_mem(sr, off, 8)?;
-        let hi = self.read_mem(sr, off.wrapping_add(8), 2)? as u16;
-        Ok(F80::new(hi, lo))
+        self.grouped(|this| {
+            let lo = this.read_mem(sr, off, 8)?;
+            let hi = this.read_mem(sr, off.wrapping_add(8), 2)? as u16;
+            Ok(F80::new(hi, lo))
+        })
     }
 
     /// Write the ten bytes of an `m80fp`.
     fn write_f80(&mut self, sr: u8, off: u64, value: F80) -> Ex<()> {
-        self.write_mem(sr, off, 8, value.sig)?;
-        self.write_mem(sr, off.wrapping_add(8), 2, u64::from(value.sign_exp))
+        self.grouped(|this| {
+            this.write_mem(sr, off, 8, value.sig)?;
+            this.write_mem(sr, off.wrapping_add(8), 2, u64::from(value.sign_exp))
+        })
     }
 
     /// Read a 128-bit operand as `[low, high]`, two bus transfers.
     fn read_xmm_mem(&mut self, sr: u8, off: u64) -> Ex<[u64; 2]> {
-        let lo = self.read_mem(sr, off, 8)?;
-        let hi = self.read_mem(sr, off.wrapping_add(8), 8)?;
-        Ok([lo, hi])
+        self.grouped(|this| {
+            let lo = this.read_mem(sr, off, 8)?;
+            let hi = this.read_mem(sr, off.wrapping_add(8), 8)?;
+            Ok([lo, hi])
+        })
     }
 
     /// Write a 128-bit operand.
     fn write_xmm_mem(&mut self, sr: u8, off: u64, value: [u64; 2]) -> Ex<()> {
-        self.write_mem(sr, off, 8, value[0])?;
-        self.write_mem(sr, off.wrapping_add(8), 8, value[1])
+        self.grouped(|this| {
+            this.write_mem(sr, off, 8, value[0])?;
+            this.write_mem(sr, off.wrapping_add(8), 8, value[1])
+        })
     }
 
     /// Refuse a memory operand that is not sixteen-byte aligned.
@@ -1399,8 +1407,14 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// The seven fields of the environment, at either width.
+    /// The seven fields of the environment, at either width: one operand of
+    /// fourteen or twenty-eight bytes.
     fn write_env(&mut self, sr: u8, off: u64, wide: bool) -> Ex<()> {
+        self.grouped(|this| this.write_env_fields(sr, off, wide))
+    }
+
+    /// [`Exec::write_env`], a field at a time.
+    fn write_env_fields(&mut self, sr: u8, off: u64, wide: bool) -> Ex<()> {
         let x = self.state.x87;
         let step = if wide { 4 } else { 2 };
         let at = |n: u64| off.wrapping_add(n * step);
@@ -1434,6 +1448,11 @@ impl Exec<'_> {
 
     /// The reading half of [`Exec::write_env`].
     fn read_env(&mut self, sr: u8, off: u64, wide: bool) -> Ex<()> {
+        self.grouped(|this| this.read_env_fields(sr, off, wide))
+    }
+
+    /// [`Exec::read_env`], a field at a time.
+    fn read_env_fields(&mut self, sr: u8, off: u64, wide: bool) -> Ex<()> {
         let step = if wide { 4u64 } else { 2 };
         let at = |n: u64| off.wrapping_add(n * step);
         let control = self.read_mem(sr, at(0), step as u8)? as u16;
@@ -1469,15 +1488,20 @@ impl Exec<'_> {
     fn x87_save(&mut self, f: &Fields) -> Ex<()> {
         let (sr, off) = self.ea();
         let wide = Self::env_wide(f);
-        self.write_env(sr, off, wide)?;
-        let base = off.wrapping_add(if wide { 28 } else { 14 });
-        // Stack order, not physical order: the image begins with `ST(0)`,
-        // which is what the manual's diagram shows and what makes the image
-        // meaningful without also knowing `TOP`.
-        for i in 0..8u8 {
-            let value = self.state.x87.raw(i);
-            self.write_f80(sr, base.wrapping_add(u64::from(i) * 10), value)?;
-        }
+        // One image of 94 or 108 bytes, which an access observer is shown
+        // in consecutive pieces (`Exec::grouped`).
+        self.grouped(|this| {
+            this.write_env(sr, off, wide)?;
+            let base = off.wrapping_add(if wide { 28 } else { 14 });
+            // Stack order, not physical order: the image begins with `ST(0)`,
+            // which is what the manual's diagram shows and what makes the
+            // image meaningful without also knowing `TOP`.
+            for i in 0..8u8 {
+                let value = this.state.x87.raw(i);
+                this.write_f80(sr, base.wrapping_add(u64::from(i) * 10), value)?;
+            }
+            Ok(())
+        })?;
         self.state.x87.init();
         Ok(())
     }
@@ -1486,17 +1510,21 @@ impl Exec<'_> {
     fn x87_restore(&mut self, f: &Fields) -> Ex<()> {
         let (sr, off) = self.ea();
         let wide = Self::env_wide(f);
-        self.read_env(sr, off, wide)?;
-        let base = off.wrapping_add(if wide { 28 } else { 14 });
-        for i in 0..8u8 {
-            let value = self.read_f80(sr, base.wrapping_add(u64::from(i) * 10))?;
-            // The register file is written directly rather than through
-            // `set`, because the tag word came out of the image and must not
-            // be recomputed: `FRSTOR` can legitimately restore a tag that
-            // disagrees with the bits beside it, and software has used that.
-            let p = self.state.x87.phys(i);
-            self.state.x87.regs[p as usize] = value;
-        }
+        self.grouped(|this| {
+            this.read_env(sr, off, wide)?;
+            let base = off.wrapping_add(if wide { 28 } else { 14 });
+            for i in 0..8u8 {
+                let value = this.read_f80(sr, base.wrapping_add(u64::from(i) * 10))?;
+                // The register file is written directly rather than through
+                // `set`, because the tag word came out of the image and must
+                // not be recomputed: `FRSTOR` can legitimately restore a tag
+                // that disagrees with the bits beside it, and software has
+                // used that.
+                let p = this.state.x87.phys(i);
+                this.state.x87.regs[p as usize] = value;
+            }
+            Ok(())
+        })?;
         self.x87_resummarise();
         Ok(())
     }
@@ -2117,12 +2145,18 @@ impl Exec<'_> {
         // The area must be sixteen-byte aligned, for the same reason
         // `MOVAPS`'s operand must be.
         self.require_aligned(off)?;
-        self.store_x87_image(sr, off, f.rex_w())?;
-        self.store_mxcsr_image(sr, off)?;
-        // All sixteen `XMM` registers, even outside 64-bit mode, where the top
-        // eight are inaccessible: the area is 512 bytes either way, and a
-        // partial write would leave a restore reading whatever was there.
-        self.store_xmm_image(sr, off, 16)
+        let wide = f.rex_w();
+        // One image, which an access observer is shown in consecutive pieces
+        // (`Exec::grouped`).
+        self.grouped(|this| {
+            this.store_x87_image(sr, off, wide)?;
+            this.store_mxcsr_image(sr, off)?;
+            // All sixteen `XMM` registers, even outside 64-bit mode, where
+            // the top eight are inaccessible: the area is 512 bytes either
+            // way, and a partial write would leave a restore reading whatever
+            // was there.
+            this.store_xmm_image(sr, off, 16)
+        })
     }
 
     /// `FXRSTOR`.
@@ -2133,9 +2167,13 @@ impl Exec<'_> {
     fn fxrstor(&mut self, f: &Fields) -> Ex<()> {
         let (sr, off) = self.ea();
         self.require_aligned(off)?;
-        let x87 = self.load_x87_image(sr, off, f.rex_w())?;
-        let mxcsr_value = self.load_mxcsr_image(sr, off)?;
-        let xmm = self.load_xmm_image(sr, off, 16)?;
+        let wide = f.rex_w();
+        let (x87, mxcsr_value, xmm) = self.grouped(|this| {
+            let x87 = this.load_x87_image(sr, off, wide)?;
+            let mxcsr_value = this.load_mxcsr_image(sr, off)?;
+            let xmm = this.load_xmm_image(sr, off, 16)?;
+            Ok((x87, mxcsr_value, xmm))
+        })?;
         self.state.x87 = x87;
         self.state.sse.mxcsr = mxcsr_value;
         self.state.sse.xmm = xmm;
@@ -2323,8 +2361,12 @@ impl Exec<'_> {
         // comparison fails; otherwise, the source operand is written into the
         // destination."
         self.require_writable(sr, off, u64::from(half) * 2)?;
-        let lo = self.read_mem(sr, off, half)?;
-        let hi = self.read_mem(sr, off.wrapping_add(u64::from(half)), half)?;
+        // One operand of eight or sixteen bytes, in two transfers each way.
+        let (lo, hi) = self.grouped(|this| {
+            let lo = this.read_mem(sr, off, half)?;
+            let hi = this.read_mem(sr, off.wrapping_add(u64::from(half)), half)?;
+            Ok((lo, hi))
+        })?;
         let width = u32::from(half) * 8;
         let mask = if width >= 64 {
             u64::MAX
@@ -2336,8 +2378,10 @@ impl Exec<'_> {
         if lo == want_lo && hi == want_hi {
             let new_lo = self.state.regs.read(3, half, false) & mask;
             let new_hi = self.state.regs.read(1, half, false) & mask;
-            self.write_mem(sr, off, half, new_lo)?;
-            self.write_mem(sr, off.wrapping_add(u64::from(half)), half, new_hi)?;
+            self.grouped(|this| {
+                this.write_mem(sr, off, half, new_lo)?;
+                this.write_mem(sr, off.wrapping_add(u64::from(half)), half, new_hi)
+            })?;
             self.set_flag(flags::ZF, true);
         } else {
             // The comparison failed, so the *memory* value is loaded — which
@@ -2345,9 +2389,14 @@ impl Exec<'_> {
             self.state.regs.write(0, half, false, lo);
             self.state.regs.write(2, half, false, hi);
             // And the write cycle the manual says happens either way, as
-            // `CMPXCHG` beside it in `Exec::execute` already does.
-            self.write_mem(sr, off, half, lo)?;
-            self.write_mem(sr, off.wrapping_add(u64::from(half)), half, hi)?;
+            // `CMPXCHG` beside it in `Exec::execute` already does — and, as
+            // there, an access observer is not shown it.
+            self.observe_mute(true);
+            let written = self
+                .write_mem(sr, off, half, lo)
+                .and_then(|()| self.write_mem(sr, off.wrapping_add(u64::from(half)), half, hi));
+            self.observe_mute(false);
+            written?;
             self.set_flag(flags::ZF, false);
         }
         Ok(())

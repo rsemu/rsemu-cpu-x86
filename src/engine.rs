@@ -355,6 +355,7 @@ use rsemu_jit::{
     Translation,
 };
 
+use super::exec::observe::Observing;
 use super::exec::{Ex, Exec, Fault, Position, State, VEC_SS};
 use super::hostexit::HostExits;
 #[cfg(test)]
@@ -987,6 +988,10 @@ fn admit(at: &mut Boundary, exec: &mut Exec<'_>, pc: u64) -> Admit {
         || st.regs.eflags & flags::RF != 0
         || st.sys.dr[7] & super::prot::dr7::ENABLES != 0
         || st.pending_db != 0
+        // An access observer is shown every operand access by the
+        // interpreter, and a block is built without the report in it
+        // (`core::exec::observe`, "What an engine has to do": decline).
+        || exec.observed()
     {
         return Admit::Interpret;
     }
@@ -1124,12 +1129,14 @@ pub(super) fn advance(
     lines: &Lines,
     position: Option<&Position>,
     host: &HostExits,
+    observe: Option<&mut Observing>,
     remaining: u64,
 ) -> (u64, Option<Exit>, u64) {
     let Jit { disp, at: bound } = jit;
     let mut exec = Exec::new(state, mem, io, cfg, lines)
         .with_position(position)
-        .with_host(host);
+        .with_host(host)
+        .with_watch(observe);
     exec.room = remaining;
     let pc = exec.state.regs.rip;
 

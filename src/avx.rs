@@ -144,9 +144,13 @@ impl Exec<'_> {
         if bytes < 8 {
             q[0] = self.read_mem(sr, off, bytes)?;
         } else {
-            for (i, word) in q.iter_mut().enumerate().take(usize::from(bytes / 8)) {
-                *word = self.read_mem(sr, off.wrapping_add(8 * i as u64), 8)?;
-            }
+            // One operand, however many quadwords it is moved in.
+            self.grouped(|this| {
+                for (i, word) in q.iter_mut().enumerate().take(usize::from(bytes / 8)) {
+                    *word = this.read_mem(sr, off.wrapping_add(8 * i as u64), 8)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(unflat(q))
     }
@@ -157,10 +161,12 @@ impl Exec<'_> {
         if bytes < 8 {
             return self.write_mem(sr, off, bytes, q[0]);
         }
-        for (i, &word) in q.iter().enumerate().take(usize::from(bytes / 8)) {
-            self.write_mem(sr, off.wrapping_add(8 * i as u64), 8, word)?;
-        }
-        Ok(())
+        self.grouped(|this| {
+            for (i, &word) in q.iter().enumerate().take(usize::from(bytes / 8)) {
+                this.write_mem(sr, off.wrapping_add(8 * i as u64), 8, word)?;
+            }
+            Ok(())
+        })
     }
 
     /// The memory operand's address, refused with `#GP(0)` when `aligned`

@@ -3178,13 +3178,16 @@ impl Exec<'_> {
             return Err(Fault::bare(VEC_UD));
         }
         let (sr, off) = self.ea();
-        let limit = self.read_mem(sr, off, 2)? as u32;
         // In 64-bit mode the pseudo-descriptor is ten bytes, not six: the
         // base is a full linear address and there is no 16-bit form. That
         // is why the width comes from the mode rather than from `opsize`,
         // which a `66` prefix could otherwise narrow.
         let width = if self.sixty_four() { 8u8 } else { 4 };
-        let base = self.read_mem(sr, off.wrapping_add(2), width)?;
+        let (limit, base) = self.grouped(|this| {
+            let limit = this.read_mem(sr, off, 2)? as u32;
+            let base = this.read_mem(sr, off.wrapping_add(2), width)?;
+            Ok((limit, base))
+        })?;
         // With a 16-bit operand size only twenty-four bits of base are loaded,
         // which is the 286 compatibility this instruction carries. The top
         // byte is not read from somewhere else — it is discarded.
@@ -3213,14 +3216,16 @@ impl Exec<'_> {
             self.state.sys.idtr
         };
         let (sr, off) = self.ea();
-        self.write_mem(sr, off, 2, u64::from(reg.limit & 0xffff))?;
         let width = if self.sixty_four() { 8u8 } else { 4 };
         let base = if f.opsize == 2 && !self.sixty_four() {
             reg.base & 0x00ff_ffff
         } else {
             reg.base
         };
-        self.write_mem(sr, off.wrapping_add(2), width, base)
+        self.grouped(|this| {
+            this.write_mem(sr, off, 2, u64::from(reg.limit & 0xffff))?;
+            this.write_mem(sr, off.wrapping_add(2), width, base)
+        })
     }
 
     /// `LLDT` and `LTR`.

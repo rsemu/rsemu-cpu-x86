@@ -171,6 +171,15 @@
 //! a user-mode personality runs a guest on. `docs/cpu/x86.md` ("Exits to the
 //! host") has where each one leaves `RIP` and what [`FaultDetail`] carries.
 //!
+//! **An observer for the guest's memory accesses** (`core::exec::observe`,
+//! [`ExitingCore::set_access_watch`]): every load and store an instruction
+//! makes for its operands — the stack and an exception's frame included —
+//! reported with its linear and physical address, the operand's width, the
+//! bytes and the instruction's address, to an observer that can also ask for
+//! [`ExitReason::WATCH`]. In every mode and under every engine; nothing on the
+//! operand path but one test when none is attached. `docs/cpu/x86.md`
+//! ("Observing memory accesses") says what a record is.
+//!
 //! A separate I/O address space for `IN`/`OUT`, supplied by the machine as a
 //! second [`AddressSpace`] — not a corner of memory, which is what the
 //! architecture says and what a PC's chipset relies on.
@@ -449,6 +458,7 @@ use rsemu_core::device::{
     DebugTranslation, Device, DeviceClass, Initiator, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
 use rsemu_core::error::{Error, Result};
+use rsemu_core::exec::observe::{AccessKinds, AccessWatch};
 use rsemu_core::exec::{Exit, ExitMask, ExitReason, ExitingCore, Run};
 use rsemu_core::props::{Props, ValueKind, check_enum};
 use rsemu_core::registry::Registry;
@@ -462,6 +472,7 @@ use rsemu_core::wire::{
     Resolve, WireId, WireSink,
 };
 
+use exec::observe::Observing;
 use exec::{Exec, Position, State};
 use hostexit::HostExits;
 
@@ -3021,6 +3032,12 @@ struct Session {
     /// reset — and in the session rather than beside it so that the step,
     /// which holds this lock already, reads it for nothing.
     host: HostExits,
+    /// The access watch a consumer attached (`core::exec::observe`), or
+    /// `None` — which is also what attaching an empty set leaves.
+    ///
+    /// Configuration, as `host` is: not in the snapshot and untouched by a
+    /// reset. Boxed so that a core nobody watches carries one word of it.
+    observe: Option<Box<Observing>>,
 }
 
 /// An Intel 8086 or 8088 core.
@@ -3103,6 +3120,7 @@ impl X86 {
                     #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
                     jit: None,
                     host: HostExits::default(),
+                    observe: None,
                 },
             ),
             pins: sync::Mutex::new(Vec::new()),
@@ -3990,6 +4008,7 @@ impl X86 {
             #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
             jit,
             host,
+            observe,
         } = &mut *session;
         // Before the space is asked for, so a pulse on a core with no address
         // space yet is still folded into its state rather than left latched.
@@ -4012,7 +4031,8 @@ impl X86 {
         let single = false;
         let mut exec = Exec::new(state, memory, io.as_deref(), &cfg, &self.lines)
             .with_position(position.as_ref())
-            .with_host(host);
+            .with_host(host)
+            .with_watch(observe.as_deref_mut());
         exec.room = remaining;
         let exit = loop {
             // The `reset` pin latches outside the lock; this is where the
@@ -4099,6 +4119,7 @@ impl X86 {
                 position,
                 jit,
                 host,
+                observe,
             } = &mut *session;
             let Some(memory) = memory.clone() else {
                 return (0, None, remaining);
@@ -4114,6 +4135,7 @@ impl X86 {
                 &self.lines,
                 position.as_ref(),
                 host,
+                observe.as_deref_mut(),
                 remaining,
             );
             if let Some(position) = position {
@@ -5744,6 +5766,40 @@ impl ExitingCore for X86 {
 
     fn set_sp(&self, sp: u64) {
         self.session.lock().state.regs.rsp = sp;
+    }
+
+    /// Loads and stores, on every part, in every mode and under every
+    /// engine: the interpreter reports both, and a translating engine
+    /// interprets for as long as a watch is attached. `docs/cpu/x86.md`
+    /// ("Observing memory accesses") says exactly what a record is here.
+    fn observable_accesses(&self) -> AccessKinds {
+        AccessKinds::ALL
+    }
+
+    /// Attach `watch`, or detach. Always in force afterwards.
+    ///
+    /// A translating engine's cache is thrown away either way: blocks are
+    /// built without the report in them, so none may run while a watch is
+    /// attached (`engine::admit` declines), and none built under one answer
+    /// is kept for the other.
+    fn set_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        let mut session = self.session.lock();
+        session.observe = watch
+            .filter(|watch| !watch.set().is_empty())
+            .map(Observing::new);
+        #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+        if let Some(jit) = session.jit.as_mut() {
+            jit.flush();
+        }
+        true
+    }
+
+    fn access_watch(&self) -> Option<AccessWatch> {
+        self.session
+            .lock()
+            .observe
+            .as_deref()
+            .map(|observe| observe.watch().clone())
     }
 }
 

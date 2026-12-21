@@ -632,11 +632,13 @@ impl Exec<'_> {
         if !off.is_multiple_of(64) {
             return Err(Fault::gp(0));
         }
-        match f.insn.op {
-            Op::XRSTOR => self.xrstor(f, sr, off),
-            Op::XSAVEC => self.xsave(f, sr, off, Format::Compacted),
-            _ => self.xsave(f, sr, off, Format::Standard),
-        }
+        // One area, which an access observer is shown in consecutive pieces
+        // (`Exec::grouped`).
+        self.grouped(|this| match f.insn.op {
+            Op::XRSTOR => this.xrstor(f, sr, off),
+            Op::XSAVEC => this.xsave(f, sr, off, Format::Compacted),
+            _ => this.xsave(f, sr, off, Format::Standard),
+        })
     }
 
     /// How many `XMM` registers the SSE component covers in this mode:
