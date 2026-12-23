@@ -3222,6 +3222,7 @@ impl Exec<'_> {
         } else {
             reg.base
         };
+        self.require_store(sr, off, 2 + u64::from(width))?;
         self.grouped(|this| {
             this.write_mem(sr, off, 2, u64::from(reg.limit & 0xffff))?;
             this.write_mem(sr, off.wrapping_add(2), width, base)

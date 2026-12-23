@@ -287,6 +287,7 @@ impl Exec<'_> {
 
     /// Write the ten bytes of an `m80fp`.
     fn write_f80(&mut self, sr: u8, off: u64, value: F80) -> Ex<()> {
+        self.require_store(sr, off, 10)?;
         self.grouped(|this| {
             this.write_mem(sr, off, 8, value.sig)?;
             this.write_mem(sr, off.wrapping_add(8), 2, u64::from(value.sign_exp))
@@ -304,6 +305,7 @@ impl Exec<'_> {
 
     /// Write a 128-bit operand.
     fn write_xmm_mem(&mut self, sr: u8, off: u64, value: [u64; 2]) -> Ex<()> {
+        self.require_store(sr, off, 16)?;
         self.grouped(|this| {
             this.write_mem(sr, off, 8, value[0])?;
             this.write_mem(sr, off.wrapping_add(8), 8, value[1])
@@ -1410,6 +1412,7 @@ impl Exec<'_> {
     /// The seven fields of the environment, at either width: one operand of
     /// fourteen or twenty-eight bytes.
     fn write_env(&mut self, sr: u8, off: u64, wide: bool) -> Ex<()> {
+        self.require_store(sr, off, if wide { 28 } else { 14 })?;
         self.grouped(|this| this.write_env_fields(sr, off, wide))
     }
 
@@ -1488,8 +1491,10 @@ impl Exec<'_> {
     fn x87_save(&mut self, f: &Fields) -> Ex<()> {
         let (sr, off) = self.ea();
         let wide = Self::env_wide(f);
-        // One image of 94 or 108 bytes, which an access observer is shown
-        // in consecutive pieces (`Exec::grouped`).
+        // One image of 94 or 108 bytes, refused whole if it cannot all be
+        // written, which an access observer is shown in consecutive pieces
+        // (`Exec::grouped`).
+        self.require_store(sr, off, if wide { 108 } else { 94 })?;
         self.grouped(|this| {
             this.write_env(sr, off, wide)?;
             let base = off.wrapping_add(if wide { 28 } else { 14 });
@@ -2146,8 +2151,10 @@ impl Exec<'_> {
         // `MOVAPS`'s operand must be.
         self.require_aligned(off)?;
         let wide = f.rex_w();
-        // One image, which an access observer is shown in consecutive pieces
+        // One image of 512 bytes, refused whole if it cannot all be written,
+        // which an access observer is shown in consecutive pieces
         // (`Exec::grouped`).
+        self.require_store(sr, off, 512)?;
         self.grouped(|this| {
             this.store_x87_image(sr, off, wide)?;
             this.store_mxcsr_image(sr, off)?;

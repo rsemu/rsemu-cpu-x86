@@ -2508,6 +2508,29 @@ impl<'a> Exec<'a> {
         Ok(())
     }
 
+    /// [`Exec::require_writable`] at the price a vector store can pay: the
+    /// segment's checks on the whole operand, and the pages only when it
+    /// lies on two of them.
+    ///
+    /// For an operand the interpreter stores in several transfers, each of
+    /// which makes its own checks — so that without this, sixteen bytes of
+    /// which the last eight are past the segment limit, or on a page that is
+    /// not mapped, would have the first eight stored before the fault. The
+    /// limit is checked against the whole operand before any of it is
+    /// accessed (*Intel SDM* volume 3 §5.3), and a store that page-faults
+    /// has not been made.
+    #[inline]
+    pub(super) fn require_store(&mut self, sr: u8, offset: u64, size: u64) -> Ex<()> {
+        if self.legacy() || size == 0 {
+            return Ok(());
+        }
+        let lin = self.seg_linear(sr, offset, size, true)?;
+        if (lin ^ lin.wrapping_add(size - 1)) & !0xfff != 0 {
+            return self.require_writable(sr, offset, size);
+        }
+        Ok(())
+    }
+
     /// Read `size` bytes from a linear address, splitting the access if it
     /// straddles a page boundary.
     // The translated engines call this, and the observed operand path

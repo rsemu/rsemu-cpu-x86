@@ -632,6 +632,13 @@ impl Exec<'_> {
         if !off.is_multiple_of(64) {
             return Err(Fault::gp(0));
         }
+        // A save writes the legacy region or the header, and usually both:
+        // 576 bytes that are refused whole if they cannot all be written.
+        // The extended components past them make their own checks as they
+        // are stored.
+        if f.insn.op != Op::XRSTOR {
+            self.require_store(sr, off, u64::from(EXTENDED))?;
+        }
         // One area, which an access observer is shown in consecutive pieces
         // (`Exec::grouped`).
         self.grouped(|this| match f.insn.op {

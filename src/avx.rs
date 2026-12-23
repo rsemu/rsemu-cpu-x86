@@ -161,6 +161,7 @@ impl Exec<'_> {
         if bytes < 8 {
             return self.write_mem(sr, off, bytes, q[0]);
         }
+        self.require_store(sr, off, u64::from(bytes))?;
         self.grouped(|this| {
             for (i, &word) in q.iter().enumerate().take(usize::from(bytes / 8)) {
                 this.write_mem(sr, off.wrapping_add(8 * i as u64), 8, word)?;

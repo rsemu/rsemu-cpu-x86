@@ -36,11 +36,15 @@ const ALIASED: u64 = 0x20_0000;
 /// A part with every vector extension the interpreter has, in flat 32-bit
 /// protected mode with the operating-system bits for SSE and AVX set.
 fn pm32() -> Pc {
-    let features = Features {
+    protected(Features {
         xsave: true,
         avx: true,
         ..Features::X86_64_V2
-    };
+    })
+}
+
+/// [`pm32`] for a part with `features`.
+fn protected(features: Features) -> Pc {
     let pc = Pc::with_features(Variant::X86_64, features);
     pc.start_protected();
     let mut sys = pc.cpu.sys();
@@ -86,10 +90,16 @@ fn pm16() -> Pc {
 /// two large pages, and the third 2 MiB of linear space — [`ALIAS`] — mapped
 /// onto the second of physical. Nothing is mapped above 6 MiB.
 fn long() -> Pc {
-    const PML4: u64 = 0x1_0000;
-    const PDPT: u64 = 0x1_1000;
-    const PDIR: u64 = 0x1_2000;
-    let pc = pm32();
+    long_from(pm32())
+}
+
+/// Where [`long`] puts its three tables: one page each, adjacent.
+const PML4: u64 = 0x1_0000;
+const PDPT: u64 = 0x1_1000;
+const PDIR: u64 = 0x1_2000;
+
+/// [`long`] entered from `pc`, a part in flat 32-bit protected mode.
+fn long_from(pc: Pc) -> Pc {
     let table = pte::PRESENT | pte::WRITABLE | pte::USER;
     let large = table | pte::PAGE_SIZE;
     pc.write(PML4, &(PDPT | table).to_le_bytes());
@@ -1027,6 +1037,8 @@ fn detaching_stops_the_reports() {
     run(&pc);
     assert!(log.is_empty());
 }
+
+mod wide;
 
 #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
 mod engines {
