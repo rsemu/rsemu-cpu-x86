@@ -10,6 +10,17 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.8](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.7...v0.4.8) - 2026-12-23
+
+### Added
+
+- *(cpu-x86)* stop on an access observer's request under the scheduler
+
+### Fixed
+
+- *(cpu-x86)* write nothing and name the refused byte when an access runs onto a refused page
+- *(cpu-x86)* check a locked store against its load when a page walk comes between
+- *(cpu-x86)* refuse a store past a limit or a mapping before any of it is written
 ## [0.4.7](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.6...v0.4.7) - 2026-12-21
 
 ### Added
