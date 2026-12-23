@@ -5449,11 +5449,27 @@ impl<'a> Exec<'a> {
 
     /// `SHLD` and `SHRD`: shift one operand, filling from another.
     ///
-    /// A count of zero does nothing, including to the flags. A count greater
-    /// than the operand size leaves the result undefined on hardware; this
-    /// core leaves the destination alone, which is the least surprising of the
-    /// available wrong answers and is documented as a choice rather than a
-    /// measurement.
+    /// A count of zero does nothing, including to the flags.
+    ///
+    /// # A count the operand cannot hold
+    ///
+    /// The count is masked to five bits (six under `REX.W`), so only a
+    /// 16-bit operand can be given one above its own width, and "if the
+    /// count is greater than the operand size, the result is undefined"
+    /// (*Intel SDM* volume 2, `SHLD`). What is here for seventeen to
+    /// thirty-one is what an AMD Zen 5 part does, over four hundred operand
+    /// pairs at each count and with the flags going in both set and clear:
+    ///
+    /// * the bits that run out of the source are **the source again** — the
+    ///   result is sixteen bits of `dst:src:src` shifted left, or of
+    ///   `src:src:dst` shifted right;
+    /// * `CF` is cleared, `AF` is set, and `SF`, `ZF` and `PF` describe the
+    ///   result;
+    /// * `OF` is cleared by `SHLD`, and by `SHRD` is whether the result's top
+    ///   two bits differ.
+    ///
+    /// A count of exactly sixteen is defined, and is that same pattern: the
+    /// destination becomes the source and `CF` is the last bit out of it.
     fn double_shift(&mut self, f: &Fields, size: u8) -> Ex<()> {
         let insn = f.insn;
         let raw = match insn.aux {
@@ -5469,13 +5485,31 @@ impl<'a> Exec<'a> {
             return Ok(());
         }
         let bits = u32::from(size) * 8;
-        if u32::from(count) >= bits {
-            return Ok(());
-        }
         let dst = self.read_arg(f, insn.dst, size)?;
         let src = self.read_arg(f, insn.src, size)?;
         let mask = Self::mask(size);
         let n = u32::from(count);
+        if n >= bits {
+            // Sixteen bits and a count of sixteen to thirty-one: forty-eight
+            // bits of pattern, so nothing here can shift out of a `u64`.
+            let (result, carry) = if insn.op == Op::SHLD {
+                let pattern = (dst << 32) | (src << 16) | src;
+                ((pattern >> (32 - n)) & mask, dst & 1 != 0)
+            } else {
+                let pattern = dst | (src << 16) | (src << 32);
+                ((pattern >> n) & mask, dst & Self::msb(size) != 0)
+            };
+            if n == bits {
+                self.set_flag(flags::CF, carry);
+            } else {
+                let top_two = (result >> (bits - 1)) ^ (result >> (bits - 2));
+                self.set_flag(flags::CF, false);
+                self.set_flag(flags::OF, insn.op == Op::SHRD && top_two & 1 != 0);
+                self.set_flag(flags::AF, true);
+            }
+            self.set_szp(result, size);
+            return self.write_arg(f, insn.dst, size, result);
+        }
         let (result, carry) = if insn.op == Op::SHLD {
             let r = ((dst << n) | (src >> (bits - n))) & mask;
             (r, (dst >> (bits - n)) & 1 != 0)
