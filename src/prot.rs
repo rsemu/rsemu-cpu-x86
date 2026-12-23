@@ -1967,6 +1967,8 @@ impl Exec<'_> {
             if is_call {
                 let cs = self.state.regs.cs;
                 let ip = self.state.regs.rip;
+                // Both or neither ([`Exec::require_pushes`]).
+                self.require_pushes(2 * u64::from(opsize))?;
                 self.push(u64::from(cs), opsize)?;
                 self.push(ip, opsize)?;
             }
@@ -2026,6 +2028,8 @@ impl Exec<'_> {
             if is_call {
                 let cs = self.state.regs.cs;
                 let ip = self.state.regs.rip;
+                // Both or neither ([`Exec::require_pushes`]).
+                self.require_pushes(2 * u64::from(opsize))?;
                 self.push(u64::from(cs), opsize)?;
                 self.push(ip, opsize)?;
             }
@@ -2135,6 +2139,8 @@ impl Exec<'_> {
             self.state.regs.ss = ss_sel;
             self.set_sp(new_sp);
 
+            // The whole frame or none of it ([`Exec::require_pushes`]).
+            self.require_pushes(u64::from(size) * (4 + u64::from(argc)))?;
             self.push(u64::from(old_ss), size)?;
             self.push(old_sp, size)?;
             for i in (0..argc as usize).rev() {
@@ -2149,6 +2155,7 @@ impl Exec<'_> {
         if is_call {
             let cs = self.state.regs.cs;
             let ip = self.state.regs.rip;
+            self.require_pushes(2 * u64::from(size))?;
             self.push(u64::from(cs), size)?;
             self.push(ip, size)?;
         }
@@ -2741,6 +2748,7 @@ impl Exec<'_> {
         let saved = u64::from(self.state.regs.eflags);
         let cs = self.state.regs.cs;
         let ip = self.state.regs.rip & 0xffff;
+        self.require_pushes(6)?;
         self.push(saved, 2)?;
         self.push(u64::from(cs), 2)?;
         self.push(ip, 2)?;
@@ -2919,6 +2927,11 @@ impl Exec<'_> {
             self.state.regs.ss = ss_sel;
             self.set_sp(aligned_frame(new_sp, long));
 
+            // The whole frame or none of it, the error code included
+            // ([`Exec::require_pushes`]).
+            let extra = u64::from(error.is_some());
+            let items = if from_v86 { 9 } else { 5 } + extra;
+            self.require_pushes(u64::from(size) * items)?;
             if from_v86 {
                 // Four more doublewords under the ordinary five: the task's
                 // data segments, which the handler cannot reach any other way
@@ -2953,6 +2966,7 @@ impl Exec<'_> {
             let old_sp = self.sp();
             self.commit_cs(target_sel, target, new_cpl);
             self.set_sp(aligned_frame(old_sp, long));
+            self.require_pushes(u64::from(size) * (5 + u64::from(error.is_some())))?;
             self.push(u64::from(old_ss), size)?;
             self.push(old_sp, size)?;
             self.push(old_flags, size)?;
@@ -2967,6 +2981,7 @@ impl Exec<'_> {
                 cpl
             };
             self.commit_cs(target_sel, target, new_cpl);
+            self.require_pushes(u64::from(size) * (3 + u64::from(error.is_some())))?;
             self.push(old_flags, size)?;
             self.push(u64::from(old_cs), size)?;
             self.push(old_ip, size)?;

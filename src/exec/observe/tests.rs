@@ -1043,6 +1043,7 @@ mod locked;
 mod masked;
 mod refused;
 mod scheduled;
+mod torn;
 mod wide;
 
 #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]

@@ -3605,6 +3605,55 @@ impl<'a> Exec<'a> {
         self.write_mem(seg::SS, sp, size, value)
     }
 
+    /// Check that the `bytes` under the stack pointer could be written, and
+    /// write nothing: what an instruction that pushes several items asks
+    /// before it pushes the first, so that a fault on a later one — the
+    /// stack running off a mapped page, or onto one the address space
+    /// refuses — does not leave the earlier ones stored.
+    ///
+    /// The checks are [`Exec::require_writable`]'s, of the run the pushes
+    /// will fill: the segment's, and the pages'. A stack pointer that wraps
+    /// within the run — `SP = 4` under a `PUSHA` — makes it two runs, the
+    /// bytes below the pointer and the top of the offsets. Nothing on an
+    /// 8086, which has no fault to raise.
+    pub(super) fn require_pushes(&mut self, bytes: u64) -> Ex<()> {
+        if self.legacy() || bytes == 0 {
+            return Ok(());
+        }
+        let width = self.stack_addr_size();
+        let sp = self.sp();
+        let low = sp.wrapping_sub(bytes) & Self::mask(width);
+        if width == 8 || sp >= bytes {
+            return self.require_writable(seg::SS, low, bytes);
+        }
+        self.require_writable(seg::SS, low, bytes - sp)?;
+        self.require_writable(seg::SS, 0, sp)
+    }
+
+    /// Run an x87 or MMX instruction so that one that faults leaves the
+    /// x87 unit as it found it.
+    ///
+    /// Both kinds change the unit before they reach memory — an x87
+    /// instruction records its instruction and operand pointers and its
+    /// opcode, an MMX one marks every register valid and zeroes `TOP` — and
+    /// an instruction that faults has not been executed: the handler's
+    /// `FNSTENV` must name the last instruction that *was*, and the
+    /// restarted instruction must find the stack it first found. Only where
+    /// the instruction can fault after its gates, which is where it has a
+    /// `memory` operand.
+    #[inline]
+    fn x87_kept(&mut self, memory: bool, run: impl FnOnce(&mut Self) -> Ex<()>) -> Ex<()> {
+        if !memory {
+            return run(self);
+        }
+        let unit = self.state.x87;
+        let done = run(self);
+        if done.is_err() {
+            self.state.x87 = unit;
+        }
+        done
+    }
+
     pub(super) fn pop(&mut self, size: u8) -> Ex<u64> {
         let sp = self.sp();
         let value = self.read_mem(seg::SS, sp, size)?;
@@ -4185,14 +4234,15 @@ impl<'a> Exec<'a> {
             return self.vex_instruction(f);
         }
         if insn.op.is_x87() {
-            return self.x87_instruction(f);
+            let memory = f.modrm.is_some_and(|m| !m.is_register());
+            return self.x87_kept(memory, |this| this.x87_instruction(f));
         }
         // Ahead of the SSE dispatcher because most MMX rows name an SSE2
         // operation (`PADDB` on `MM` registers is `PADDB`); the row's
         // operands are what route it here, with MMX's gates and its x87 side
         // effects.
         if insn.is_mmx() {
-            return self.mmx_instruction(f);
+            return self.x87_kept(true, |this| this.mmx_instruction(f));
         }
         if insn.op.is_simd() {
             return self.sse_instruction(f);
@@ -5007,6 +5057,9 @@ impl<'a> Exec<'a> {
     fn pusha(&mut self, f: &Fields) -> Ex<()> {
         let size = f.opsize;
         let original_sp = self.sp();
+        // All eight or none: a fault on a later register must not leave the
+        // earlier ones on the stack.
+        self.require_pushes(8 * u64::from(size))?;
         for index in 0..8u8 {
             let value = if index == 4 {
                 original_sp
@@ -5039,6 +5092,44 @@ impl<'a> Exec<'a> {
         let frame = f.imm & 0xffff;
         let level = (f.imm2 & 0x1f) as u8;
         let bp = self.state.regs.read(5, size, false);
+        // Everything the instruction can fault on is asked first, so that
+        // one that faults has pushed nothing: the pushes — the frame
+        // pointer, a pointer for each enclosing level, and the new frame's
+        // own — and then the stack pointer it ends with, of which the
+        // instruction page says `#PF` "if a write using the final value of
+        // the stack pointer (within the current stack segment) would cause
+        // a page fault" and `#SS(0)` "if the new value of the SP or ESP
+        // register is outside the stack segment limit" (*Intel SDM* volume
+        // 2, `ENTER`).
+        let pushes = u64::from(size) * (1 + u64::from(level));
+        self.require_pushes(pushes)?;
+        if frame != 0 && !self.legacy() {
+            let width = self.stack_addr_size();
+            let end = self.sp().wrapping_sub(pushes).wrapping_sub(frame) & Self::mask(width);
+            self.require_writable(seg::SS, end, u64::from(size))?;
+        }
+        // The enclosing frames' pointers are loaded before the first push
+        // for the same reason, where no push could have changed what they
+        // load: the display they come from is above the stack pointer in
+        // any program that has one. Where the two runs do overlap they are
+        // loaded as the pseudocode orders them, each after the pushes
+        // before it.
+        let stack = self.stack_addr_size();
+        let copies = u64::from(level.saturating_sub(1));
+        let from = self.state.regs.read(5, stack, false);
+        let span = copies * u64::from(size);
+        let (sp, low) = (self.sp(), self.sp().wrapping_sub(pushes));
+        // Neither run wrapping, and the display wholly above the pushes or
+        // wholly below them.
+        let apart =
+            !self.legacy() && from >= span && sp >= pushes && (from - span >= sp || from <= low);
+        let mut loaded = [0u64; 31];
+        if apart {
+            for i in 0..copies {
+                let at = from.wrapping_sub((i + 1) * u64::from(size)) & Self::mask(stack);
+                loaded[i as usize] = self.read_mem(seg::SS, at, size)?;
+            }
+        }
         self.push(bp, size)?;
         let frame_ptr = self.sp();
         // The walk down the enclosing frames steps by the *operand* size and
@@ -5047,14 +5138,17 @@ impl<'a> Exec<'a> {
         // the instruction has (*Intel SDM* volume 2, `ENTER`, "Operation":
         // "IF StackSize = 32 EBP := EBP - 4; Push([EBP]); ELSE (* StackSize =
         // 16 *) BP := BP - 4; Push([BP]);").
-        let stack = self.stack_addr_size();
-        for _ in 1..level {
+        for i in 1..level {
             // Each nesting level copies the pointer to the frame one level out,
             // building the display the callee walks.
             let bp = self.state.regs.read(5, stack, false);
             let bp = bp.wrapping_sub(u64::from(size)) & Self::mask(stack);
             self.state.regs.write(5, stack, false, bp);
-            let value = self.read_mem(seg::SS, bp, size)?;
+            let value = if apart {
+                loaded[usize::from(i - 1)]
+            } else {
+                self.read_mem(seg::SS, bp, size)?
+            };
             self.push(value, size)?;
         }
         if level > 0 {
