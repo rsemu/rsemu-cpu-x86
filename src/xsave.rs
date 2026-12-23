@@ -632,13 +632,6 @@ impl Exec<'_> {
         if !off.is_multiple_of(64) {
             return Err(Fault::gp(0));
         }
-        // A save writes the legacy region or the header, and usually both:
-        // 576 bytes that are refused whole if they cannot all be written.
-        // The extended components past them make their own checks as they
-        // are stored.
-        if f.insn.op != Op::XRSTOR {
-            self.require_store(sr, off, u64::from(EXTENDED))?;
-        }
         // One area, which an access observer is shown in consecutive pieces
         // (`Exec::grouped`).
         self.grouped(|this| match f.insn.op {
@@ -671,10 +664,6 @@ impl Exec<'_> {
         let inuse = self.xinuse();
         let count = self.xmm_count();
         let header = off.wrapping_add(HEADER);
-        // The extended components' images, gathered before anything is
-        // written so the one borrow of `State` the hooks need is not held
-        // across the bus.
-        let mut extended = alloc::vec::Vec::new();
         let save = match format {
             Format::Standard => rfbm,
             Format::Compacted => {
@@ -685,37 +674,23 @@ impl Exec<'_> {
                 save
             }
         };
+        // `MXCSR` and its mask. In the standard form they belong to
+        // whichever of SSE and AVX is asked for — either kind of vector
+        // instruction depends on them — and in the compacted form to the SSE
+        // component outright.
+        let control = match format {
+            Format::Standard => save & (xcr0::SSE | xcr0::AVX) != 0,
+            Format::Compacted => save & xcr0::SSE != 0,
+        };
+        // Where each extended component that is saved goes.
+        let mut extended = alloc::vec::Vec::new();
         match format {
             Format::Standard => {
-                // Read first: a header that is not writable faults before a
-                // byte of the area has changed.
-                let old = self.read_mem(sr, header, 8)?;
-                if save & xcr0::X87 != 0 {
-                    self.store_x87_image(sr, off, wide)?;
-                }
-                if save & xcr0::SSE != 0 {
-                    self.store_xmm_image(sr, off, count)?;
-                }
-                // `MXCSR` belongs to whichever of SSE and AVX is asked for:
-                // either kind of vector instruction depends on it.
-                if save & (xcr0::SSE | xcr0::AVX) != 0 {
-                    self.store_mxcsr_image(sr, off)?;
-                }
                 for c in COMPONENTS.iter().filter(|c| save & (1 << c.bit) != 0) {
                     extended.push((u64::from(c.offset), *c));
                 }
-                self.store_components(sr, off, count, &extended)?;
-                let bv = (old & !rfbm) | (inuse & rfbm);
-                self.write_mem(sr, header, 8, bv)?;
             }
             Format::Compacted => {
-                if save & xcr0::X87 != 0 {
-                    self.store_x87_image(sr, off, wide)?;
-                }
-                if save & xcr0::SSE != 0 {
-                    self.store_mxcsr_image(sr, off)?;
-                    self.store_xmm_image(sr, off, count)?;
-                }
                 let mut at = EXTENDED;
                 for c in COMPONENTS.iter().filter(|c| rfbm & (1 << c.bit) != 0) {
                     if c.align64 {
@@ -726,7 +701,67 @@ impl Exec<'_> {
                     }
                     at += c.size;
                 }
-                self.store_components(sr, off, count, &extended)?;
+            }
+        }
+        // Every byte the instruction is going to write, as runs in ascending
+        // order, refused whole before the first of them is written — and
+        // before the standard form's load of `XSTATE_BV`, so an area that is
+        // refused has not been touched at all. The header's own run is the
+        // one or two fields the form writes: "the XSAVE instruction does not
+        // write any part of the XSAVE header other than the XSTATE_BV field"
+        // (*Intel SDM* volume 1 §13.7), and `XSAVEC` writes `XCOMP_BV`
+        // beside it (§13.10).
+        let mut runs: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+        let mut run = |start: u64, len: u64| match runs.last_mut() {
+            Some(last) if last.0 + last.1 == start => last.1 += len,
+            _ => runs.push((start, len)),
+        };
+        if save & xcr0::X87 != 0 {
+            run(0, 24);
+        }
+        if control {
+            run(24, 8);
+        }
+        if save & xcr0::X87 != 0 {
+            run(32, 128);
+        }
+        if save & xcr0::SSE != 0 {
+            run(160, 16 * u64::from(count));
+        }
+        run(
+            HEADER,
+            match format {
+                Format::Standard => 8,
+                Format::Compacted => 16,
+            },
+        );
+        for (at, c) in &extended {
+            run(*at, 8 * u64::from((c.words)(count)));
+        }
+        self.require_stores(sr, off, &runs)?;
+
+        // Standard: `XSTATE_BV` is rewritten for the requested components
+        // only, so what it held is read first.
+        let old = match format {
+            Format::Standard => self.read_mem(sr, header, 8)?,
+            Format::Compacted => 0,
+        };
+        if save & xcr0::X87 != 0 {
+            self.store_x87_image(sr, off, wide)?;
+        }
+        if control {
+            self.store_mxcsr_image(sr, off)?;
+        }
+        if save & xcr0::SSE != 0 {
+            self.store_xmm_image(sr, off, count)?;
+        }
+        self.store_components(sr, off, count, &extended)?;
+        match format {
+            Format::Standard => {
+                let bv = (old & !rfbm) | (inuse & rfbm);
+                self.write_mem(sr, header, 8, bv)?;
+            }
+            Format::Compacted => {
                 self.write_mem(sr, header, 8, save)?;
                 self.write_mem(sr, header.wrapping_add(8), 8, rfbm | COMPACTED)?;
             }

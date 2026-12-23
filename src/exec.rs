@@ -2596,6 +2596,26 @@ impl<'a> Exec<'a> {
         Ok(())
     }
 
+    /// [`Exec::require_store`] for an image that is written as several
+    /// separate runs of bytes with gaps between them that are left alone —
+    /// an `XSAVE` area, whose legacy region, header and extended components
+    /// are each written or not as the instruction was asked.
+    ///
+    /// `runs` are `(start, length)` pairs relative to `offset`, in ascending
+    /// order and not touching one another. Every page a run lies on is
+    /// checked, and no page that only a gap lies on: a page nothing would be
+    /// written to is not one the instruction may fault on. One run is
+    /// [`Exec::require_store`]'s case and is left to it.
+    pub(super) fn require_stores(&mut self, sr: u8, offset: u64, runs: &[(u64, u64)]) -> Ex<()> {
+        if let [(start, len)] = *runs {
+            return self.require_store(sr, offset.wrapping_add(start), len);
+        }
+        for &(start, len) in runs {
+            self.require_writable(sr, offset.wrapping_add(start), len)?;
+        }
+        Ok(())
+    }
+
     /// Read `size` bytes from a linear address, splitting the access if it
     /// straddles a page boundary.
     // The translated engines call this, and the observed operand path

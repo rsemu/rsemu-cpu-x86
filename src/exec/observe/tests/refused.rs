@@ -257,6 +257,62 @@ const STORES: &[Case] = &[
         len: 832,
         worlds: ALL,
     },
+    // The same area with the edge further along it: under the header, at
+    // the start of the AVX component, and inside that component.
+    Case {
+        what: "xsave [edge - 0x200]",
+        opcode: &[0x0f, 0xae],
+        reg: 4,
+        immediate: &[],
+        back: 0x200,
+        len: 832,
+        worlds: ALL,
+    },
+    Case {
+        what: "xsave [edge - 0x240]",
+        opcode: &[0x0f, 0xae],
+        reg: 4,
+        immediate: &[],
+        back: 0x240,
+        len: 832,
+        worlds: ALL,
+    },
+    Case {
+        what: "xsave [edge - 0x280]",
+        opcode: &[0x0f, 0xae],
+        reg: 4,
+        immediate: &[],
+        back: 0x280,
+        len: 832,
+        worlds: ALL,
+    },
+    Case {
+        what: "xsaveopt [edge - 0x280]",
+        opcode: &[0x0f, 0xae],
+        reg: 6,
+        immediate: &[],
+        back: 0x280,
+        len: 832,
+        worlds: ALL,
+    },
+    Case {
+        what: "xsavec [edge - 0x240]",
+        opcode: &[0x0f, 0xc7],
+        reg: 4,
+        immediate: &[],
+        back: 0x240,
+        len: 832,
+        worlds: ALL,
+    },
+    Case {
+        what: "xsavec [edge - 0x280]",
+        opcode: &[0x0f, 0xc7],
+        reg: 4,
+        immediate: &[],
+        back: 0x280,
+        len: 832,
+        worlds: ALL,
+    },
 ];
 
 /// The vector and error code of a fault exit.
@@ -373,6 +429,97 @@ fn a_store_onto_a_refused_page_writes_nothing_and_names_the_first_refused_byte()
                 }
             }
         }
+    }
+}
+
+#[test]
+fn an_extended_state_save_is_not_refused_for_a_page_it_would_not_write() {
+    // The legacy region is on the refused page and the header and the AVX
+    // component on the page after it. A save that was asked for nothing in
+    // the legacy region writes nothing there, so it is made: `XSAVE` with
+    // an empty mask rewrites `XSTATE_BV` alone, and `XSAVEC` asked for AVX
+    // writes the two header fields and that component.
+    for world in [World::Pm16, World::Pm32, World::Long] {
+        for (what, opcode, mask, written) in [
+            ("xsave, nothing requested", &[0x0f, 0xae][..], 0u64, 8u64),
+            ("xsavec, AVX requested", &[0x0f, 0xc7][..], 4, 16 + 128),
+        ] {
+            let what = alloc::format!("{what}, {world:?}");
+            let pc = world.build();
+            let (_, code_at) = world.origin();
+            // 512 bytes before the end of the refused page.
+            load(&pc, code_at, &[&world.insn(opcode, 4, -0xe00, &[])]);
+            let mut regs = pc.regs();
+            regs.rax = mask;
+            regs.rdx = 0;
+            pc.cpu.set_regs(regs);
+            pc.cpu.session.lock().state.sse.ymm_hi[1] = [0x2122_2324_2526_2728, 1];
+            let edge = world.edge_physical();
+            pc.write(edge, &[0xee; 0x1000]);
+            pc.write(edge + 0x1000, &[0; 0x400]);
+            refuse(&pc, edge, Refusal::Unmapped);
+            let log = watch_all(&pc);
+            let (_, exit) = pc.cpu.step_to_exit();
+            assert_eq!(exit, None, "{what}");
+            let stores: Vec<MemAccess> = log.take().into_iter().filter(|a| a.is_store()).collect();
+            assert!(!stores.is_empty(), "{what}");
+            let wide = if world == World::Long { 128 } else { 0 };
+            let total: u64 = stores.iter().map(|a| u64::from(a.width())).sum();
+            assert_eq!(total, written + if mask == 4 { wide } else { 0 }, "{what}");
+            for access in &stores {
+                assert!(
+                    access.address() >= world.edge() + 0x1000,
+                    "{what}: {access:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_extended_state_save_that_page_faults_past_its_header_writes_nothing() {
+    // Not the address space this time but the page tables: nothing is
+    // mapped above 6 MiB in the long-mode world, and the area ends there —
+    // the legacy region and the header below, the AVX component above.
+    const END: u64 = ALIAS + 0x20_0000;
+    for (what, opcode, back) in [
+        ("xsave", &[0x0f, 0xae][..], 0x240u64),
+        ("xsave", &[0x0f, 0xae][..], 0x280),
+        ("xsavec", &[0x0f, 0xc7][..], 0x240),
+        ("xsavec", &[0x0f, 0xc7][..], 0x2c0),
+    ] {
+        let what = alloc::format!("{what} [end - {back:#x}]");
+        let pc = World::Long.build();
+        let mut code = Vec::from(opcode);
+        code.extend_from_slice(&[4 << 3 | 4, 0x25]);
+        code.extend_from_slice(&((END - back) as u32).to_le_bytes());
+        load(&pc, at::CODE0, &[&code]);
+        let mut regs = pc.regs();
+        regs.rax = 7;
+        regs.rdx = 0;
+        pc.cpu.set_regs(regs);
+        {
+            let mut session = pc.cpu.session.lock();
+            session.state.sse.xmm[1] = [0x0102_0304_0506_0708, 0x1112_1314_1516_1718];
+            session.state.sse.ymm_hi[1] = [0x2122_2324_2526_2728, 0x3132_3334_3536_3738];
+        }
+        // The last megabytes of the alias are the last of what it maps.
+        let physical = ALIASED + 0x20_0000 - 0x1000;
+        pc.write(physical, &[0xee; 0x1000]);
+        pc.write(physical + 0x1000 - back + 512, &[0; 64]);
+        let before: Vec<u8> = (0..0x1000)
+            .map(|i| pc.ram.read_u8(physical + i).unwrap())
+            .collect();
+        let log = watch_all(&pc);
+        let (_, exit) = pc.cpu.step_to_exit();
+        let exit = exit.unwrap_or_else(|| panic!("{what}: no fault"));
+        assert_eq!(fault_of(&exit), (14, WRITE), "{what}");
+        assert_eq!((exit.address, exit.access), (END, Access::Write), "{what}");
+        let after: Vec<u8> = (0..0x1000)
+            .map(|i| pc.ram.read_u8(physical + i).unwrap())
+            .collect();
+        assert!(before == after, "{what}: torn");
+        assert!(log.is_empty(), "{what}: {:?}", log.snapshot());
     }
 }
 

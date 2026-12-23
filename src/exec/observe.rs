@@ -387,8 +387,9 @@ impl Exec<'_> {
     /// When `access` faults part-way, the stores it had already made are
     /// reported, because memory holds them; the loads are not, because the
     /// operand was never loaded. The operands and images stored through
-    /// here are checked whole first (`Exec::require_store`), so that is
-    /// left to the extended components of an `XSAVE` area.
+    /// here are checked whole first (`Exec::require_store`, and
+    /// `Exec::require_stores` for an `XSAVE` area), so that is a store the
+    /// address space took when asked and then refused.
     ///
     /// The records are made when the outermost group ends, in the order the
     /// transfers were made — unless that order was not ascending, as it is
