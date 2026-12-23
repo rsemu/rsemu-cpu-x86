@@ -15,11 +15,11 @@ use crate::hostexit::FaultDetail;
 /// with fewer permissions would let the access through to the RAM
 /// underneath, which is how the space resolves an overlap.
 #[derive(Debug)]
-struct Refused(Refusal);
+pub(super) struct Refused(pub(super) Refusal);
 
 /// How the page is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
+pub(super) enum Refusal {
     /// Nothing is there: loads and stores are refused, a debugger's
     /// included, as not present.
     Unmapped,
@@ -51,7 +51,7 @@ impl MemOps for Refused {
 }
 
 /// Put a refusing page over the RAM at physical `at`.
-fn refuse(pc: &Pc, at: u64, how: Refusal) -> MappingId {
+pub(super) fn refuse(pc: &Pc, at: u64, how: Refusal) -> MappingId {
     let region = Region::io("refused", 0x1000, Arc::new(Refused(how)));
     pc.cpu
         .space()

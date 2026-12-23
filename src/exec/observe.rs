@@ -13,7 +13,13 @@
 //! instruction fetch has its own path, and the processor's accesses to its
 //! own structures (page tables, descriptor tables, a task state segment) go
 //! through `Exec::sys_read`, `Exec::sys_write` and the physical layer
-//! directly. So those two functions are the seam, and each tests one field —
+//! directly. The contract has no kind for a fetch — `MemAccessKind` is a load
+//! or a store, and "instruction fetches" head its list of what is not
+//! reported — so there is nothing here that could watch execution: a set
+//! armed over an instruction's own bytes is never asked about them, and a
+//! fetch the *address space* refuses is an ordinary `#PF` exit naming the
+//! refused byte with `Access::Execute` (`tests/fetch.rs`). So those two
+//! functions are the seam, and each tests one field —
 //! [`Exec::observe`], a `None` on a core nobody attached anything to — before
 //! it does anything else. With a watch attached they hand the whole access to
 //! [`Exec::read_mem_observed`] and [`Exec::write_mem_observed`], which make

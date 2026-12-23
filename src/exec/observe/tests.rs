@@ -1038,6 +1038,7 @@ fn detaching_stops_the_reports() {
     assert!(log.is_empty());
 }
 
+mod fetch;
 mod locked;
 mod masked;
 mod refused;
