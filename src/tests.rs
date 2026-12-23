@@ -15022,3 +15022,6 @@ mod bmi;
 mod parity;
 /// The counter's declared rate and `RDPID`: `tests/timekeeping.rs`.
 mod timekeeping;
+/// A counter the embedder supplies and shares between cores:
+/// `tests/tsc.rs`.
+mod tsc;

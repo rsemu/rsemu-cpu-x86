@@ -136,7 +136,9 @@
 //! **The model-specific registers** ([`prot::msr`]): `RDMSR` and `WRMSR`
 //! reaching `IA32_EFER`, the four `SYSCALL` registers, the three segment-base
 //! registers, the time-stamp counter that `RDTSC` also reads,
-//! `IA32_TSC_AUX` that `RDTSCP` reads beside it,
+//! `IA32_TSC_AUX` that `RDTSCP` reads beside it — the counter is the core's
+//! own count unless the embedder supplies one, which the cores of a machine
+//! can then share ([`tsc`], [`X86::attach_tsc`]) —
 //! `IA32_MISC_ENABLE`, the twenty memory-type range registers
 //! ([`prot::mtrr`]), and
 //! `IA32_APIC_BASE` — which is the one whose *state* is not in the processor at
@@ -426,6 +428,7 @@ mod mmx;
 pub mod paging;
 pub mod prot;
 mod simd;
+pub mod tsc;
 mod xsave;
 
 #[cfg(test)]
@@ -478,6 +481,9 @@ use exec::{Exec, Position, State};
 use hostexit::HostExits;
 
 pub use hostexit::{FaultDetail, VectorSet};
+#[cfg(target_has_atomic = "64")]
+pub use tsc::ClockTsc;
+pub use tsc::TscSource;
 
 /// The flags register.
 ///
@@ -3649,9 +3655,15 @@ impl X86 {
     /// the two are different numbers and why a guest comparing two processors
     /// needs this one. They differ by at most one instruction, and never at a
     /// round boundary.
+    ///
+    /// With a counter source attached ([`attach_tsc`](X86::attach_tsc)) it
+    /// is the source's count plus this core's offset instead.
     #[must_use]
     pub fn tsc(&self) -> u64 {
         let session = self.session.lock();
+        if let Some(source) = &session.state.tsc_source {
+            return source.ticks().wrapping_add(session.state.tsc_offset);
+        }
         let bias = Self::counter_bias(&session);
         session.state.tsc(bias)
     }
@@ -3688,10 +3700,88 @@ impl X86 {
     /// raw charge count: a hand-over that arrived while this core carried an
     /// overrun would otherwise move the guest's counter by that overrun
     /// (`exec::State::set_tsc`).
+    ///
+    /// With a counter source attached ([`attach_tsc`](X86::attach_tsc)) this
+    /// is a `WRMSR` to `IA32_TSC` made from outside: it sets this core's
+    /// offset from the source, so the core reads `cycles` next and the
+    /// source and its other cores do not move.
     pub fn set_cycles(&self, cycles: u64) {
         let mut session = self.session.lock();
+        if let Some(source) = &session.state.tsc_source {
+            let offset = cycles.wrapping_sub(source.ticks());
+            session.state.tsc_offset = offset;
+            return;
+        }
         let bias = Self::counter_bias(&session);
         session.state.set_tsc(cycles, bias);
+    }
+
+    /// Have `RDTSC`, `RDTSCP` and `IA32_TIME_STAMP_COUNTER` read `source`
+    /// instead of this core's own count — the same `source` on every core of
+    /// a machine is one counter for all of them, advancing at whatever rate
+    /// the embedder gave it.
+    ///
+    /// The [`tsc`] module has the contract: what a source is, what a write
+    /// to the counter does once one is attached, what a reset and a snapshot
+    /// do, and why none of it reaches a core that was not given one. In
+    /// short: the core reads the source exactly from here on (any offset an
+    /// earlier write left is dropped), under every engine; a write moves
+    /// this core alone; and the source is wiring, which no snapshot carries.
+    ///
+    /// For an embedder that drives its cores itself. Under rsemu's scheduler
+    /// the cores on one crystal already share a counter, deterministically,
+    /// and attaching a source there replaces that with the source's.
+    ///
+    /// ```
+    /// # #[cfg(target_has_atomic = "64")] {
+    /// use rsemu_core::sched::HostClock;
+    /// use rsemu_cpu_x86::{ClockTsc, Config, X86};
+    /// use std::sync::Arc;
+    /// use std::sync::atomic::{AtomicU64, Ordering};
+    ///
+    /// // The embedder's clock: here one it steps itself, so the run is
+    /// // deterministic. A host that wants real time hands in
+    /// // `rsemu_core::host::clock::MonotonicClock` instead.
+    /// #[derive(Debug, Default)]
+    /// struct Virtual(AtomicU64);
+    /// impl HostClock for Virtual {
+    ///     fn monotonic_nanos(&self) -> u64 {
+    ///         self.0.load(Ordering::Relaxed)
+    ///     }
+    /// }
+    ///
+    /// let clock = Arc::new(Virtual::default());
+    /// let tsc = Arc::new(ClockTsc::new(clock.clone(), 3_000_000_000));
+    /// let (a, b) = (X86::new(Config::X86_64), X86::new(Config::X86_64));
+    /// a.attach_tsc(tsc.clone());
+    /// b.attach_tsc(tsc.clone());
+    ///
+    /// clock.0.store(1_000_000, Ordering::Relaxed); // one millisecond
+    /// assert_eq!(a.tsc(), 3_000_000);
+    /// assert_eq!(b.tsc(), 3_000_000);
+    /// // What a clock page publishes as its base: one instant, not two.
+    /// assert_eq!(tsc.ticks_at(1_000_000), 3_000_000);
+    /// # }
+    /// ```
+    pub fn attach_tsc(&self, source: Arc<dyn TscSource>) {
+        let mut session = self.session.lock();
+        session.state.tsc_offset = 0;
+        session.state.tsc_source = Some(source);
+    }
+
+    /// Take the counter source away again, and hand it back.
+    ///
+    /// The core counts for itself from here, starting at the value its
+    /// guest could last have read — the source's count plus this core's
+    /// offset — so the counter does not step at the change.
+    pub fn detach_tsc(&self) -> Option<Arc<dyn TscSource>> {
+        let mut session = self.session.lock();
+        let source = session.state.tsc_source.take()?;
+        let now = source.ticks().wrapping_add(session.state.tsc_offset);
+        session.state.tsc_offset = 0;
+        let bias = Self::counter_bias(&session);
+        session.state.set_tsc(now, bias);
+        Some(source)
     }
 
     /// Whether a `HLT` has stopped the core.
@@ -5360,7 +5450,9 @@ impl Device for X86 {
             // position goes back to the start, so that a reset-and-rerun
             // draws the same numbers (`core::rand`).
             let seed = session.state.rng.seed();
-            session.state = State::new(self.cfg.variant);
+            let mut fresh = State::new(self.cfg.variant);
+            fresh.rewire(&mut session.state);
+            session.state = fresh;
             session.state.seed_random(seed, 0);
         } else {
             // A warm reset is a pulse on the RESET pin, and on an 8086 that is
@@ -5777,7 +5869,11 @@ impl Device for X86 {
         // convenient, because the page tables it would cache have just been
         // restored underneath it.
         state.tlb.flush();
-        self.session.lock().state = state;
+        let mut session = self.session.lock();
+        // The counter source is wiring and stays plugged in (`crate::tsc`).
+        state.rewire(&mut session.state);
+        session.state = state;
+        drop(session);
         self.lines.restore((intr, nmi_level, nmi_latch, vector));
         self.lines.set_a20(a20);
         self.lines

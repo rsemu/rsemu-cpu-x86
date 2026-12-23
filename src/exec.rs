@@ -91,6 +91,7 @@
 //! measurement, and the measurement is reproducible by anyone with the corpus.
 //! No copyleft emulator was consulted.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use rsemu_core::error::BusError;
@@ -107,6 +108,7 @@ use super::hostexit::{FaultDetail, HostExits};
 use super::isa::{self, Arg, Bits, Fields, Op, Rep, seg};
 use super::paging::{self, Tlb};
 use super::prot::{self, Sys, cr0, dr6, dr7};
+use super::tsc::TscSource;
 use super::{Config, Lines, Regs, Variant, flags, linear};
 
 pub(crate) mod observe;
@@ -443,6 +445,24 @@ pub(super) struct State {
     /// Not architectural and not in the snapshot: it belongs to the host's
     /// breakpoints, which are configuration rather than state.
     pub break_resume: Option<u64>,
+    /// The time-stamp counter the embedder supplied (`crate::tsc`,
+    /// `X86::attach_tsc`), or `None`: a core that counts for itself, off
+    /// [`State::cycles`].
+    ///
+    /// Wiring, not state — never serialized, and carried across a power-on
+    /// reset and a restore by the two places that replace a `State` whole
+    /// ([`State::rewire`]). It is here rather than beside the state because
+    /// only the instruction that reads the counter wants it: in the session
+    /// it would be a field every interpreter borrow is built with, which is
+    /// a cost on every `step` for something a guest asks for now and then.
+    pub tsc_source: Option<Arc<dyn TscSource>>,
+    /// What this core adds to [`State::tsc_source`] to make the counter its
+    /// guest reads: zero until the guest or the host writes the counter, and
+    /// unused without a source.
+    ///
+    /// Not in the snapshot, like the source it is measured against: a
+    /// power-on reset and a restore leave a core reading its source exactly.
+    pub tsc_offset: u64,
     /// Debug-exception conditions held over to the next instruction boundary
     /// — `DR6` bits, `BS` and `B0`-`B3` — because the instruction that raised
     /// them also set the interrupt shadow.
@@ -964,6 +984,14 @@ impl State {
         self.cycles = value.wrapping_add(self.debt).wrapping_sub(bias);
     }
 
+    /// Take over the wiring of the state this one replaces — a power-on
+    /// reset's, a restored snapshot's — which is the counter source
+    /// ([`State::tsc_source`]). The offset is not taken: the new state reads
+    /// the source exactly.
+    pub(super) fn rewire(&mut self, old: &mut State) {
+        self.tsc_source = old.tsc_source.take();
+    }
+
     /// Power-on state, before the reset sequence has run.
     pub(super) fn new(variant: Variant) -> State {
         let (regs, sys) = if variant.is_32bit() {
@@ -998,6 +1026,8 @@ impl State {
             last_fault: 0,
             debt: 0,
             break_resume: None,
+            tsc_source: None,
+            tsc_offset: 0,
             pending_db: 0,
             rng: Stream::new(0),
             rng_draws: 0,
@@ -1589,8 +1619,15 @@ impl<'a> Exec<'a> {
     /// [`State::tsc`] through [`Position::counter_bias`] — and on a core no
     /// scheduler is driving, which has neither a cursor nor a grant, the plain
     /// charge count less the debt.
+    ///
+    /// With a counter source attached it is the source's count plus this
+    /// core's offset instead, and neither the charge count nor the
+    /// scheduler's position has a part in it (`crate::tsc`).
     #[inline]
     pub(super) fn tsc(&self) -> u64 {
+        if let Some(source) = &self.state.tsc_source {
+            return source.ticks().wrapping_add(self.state.tsc_offset);
+        }
         let bias = self
             .position
             .map_or(0, |at| at.counter_bias(self.used, self.state.debt));
@@ -1599,7 +1636,14 @@ impl<'a> Exec<'a> {
 
     /// Move the counter, as `WRMSR IA32_TIME_STAMP_COUNTER` does, through the
     /// same bias [`Exec::tsc`] reads it through.
+    ///
+    /// With a counter source attached the write moves this core's offset
+    /// and nothing else: the source is every core's.
     pub(super) fn set_tsc(&mut self, value: u64) {
+        if let Some(source) = &self.state.tsc_source {
+            self.state.tsc_offset = value.wrapping_sub(source.ticks());
+            return;
+        }
         let bias = self
             .position
             .map_or(0, |at| at.counter_bias(self.used, self.state.debt));
