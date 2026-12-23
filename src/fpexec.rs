@@ -468,7 +468,7 @@ impl Exec<'_> {
             }
             Op::FLDCW => {
                 let value = self.read_arg(f, Arg::Ew, 2)? as u16;
-                self.state.x87.control = value;
+                self.state.x87.control = cw::loaded(value);
                 // Loading a control word can unmask an exception that is
                 // already flagged, and the summary bit has to catch up — this
                 // is how an `FLDCW` becomes the instruction *after* which the
@@ -1482,7 +1482,7 @@ impl Exec<'_> {
             (ip, cs as u16, 0, dp, ds as u16)
         };
         let x = &mut self.state.x87;
-        x.control = control;
+        x.control = cw::loaded(control);
         x.status = status;
         x.tag = tag;
         x.last_ip = ip;
@@ -2358,7 +2358,7 @@ impl Exec<'_> {
         // Every field is overwritten below; the starting value is only a
         // well-formed unit to write into.
         let mut x = X87::new();
-        x.control = control;
+        x.control = cw::loaded(control);
         x.status = status;
         x.last_op = last_op;
         x.last_ip = ip;

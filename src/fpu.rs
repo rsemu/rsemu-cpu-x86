@@ -91,6 +91,29 @@ pub mod cw {
     /// What `FNINIT` loads: every exception masked, 64-bit precision, round to
     /// nearest (§8.1.5).
     pub const RESET: u16 = 0x037f;
+
+    /// The bits a load can change: the six masks, precision and rounding
+    /// control, and infinity control.
+    pub const WRITABLE: u16 = MASKS | PC | RC | IC;
+    /// Bit 6, which is reserved and reads as one — it is set in
+    /// [`RESET`], and no load clears it.
+    pub const FIXED: u16 = 1 << 6;
+
+    /// The control word a processor holds after `value` is loaded into it,
+    /// by `FLDCW`, `FLDENV`, `FRSTOR`, `FXRSTOR` or `XRSTOR`.
+    ///
+    /// Bits 7 and 13 to 15 are reserved (§8.1.5, figure 8-6) and do not
+    /// stick: they read back as zero whatever was loaded, and bit 6 as one.
+    /// The manual draws the reserved bits without saying what a load of them
+    /// does; this is what an AMD Zen 5 part does for all five instructions —
+    /// `FFFF` reads back as `1F7F`, `0000` as `0040` and `39F5` as `1975` —
+    /// and it is what makes an image a guest hands back comparable with the
+    /// one a processor would have kept.
+    #[inline]
+    #[must_use]
+    pub const fn loaded(value: u16) -> u16 {
+        (value & WRITABLE) | FIXED
+    }
 }
 
 // ---------------------------------------------------------------------------

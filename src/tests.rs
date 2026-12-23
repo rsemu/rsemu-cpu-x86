@@ -8385,6 +8385,67 @@ mod long_mode {
             assert_eq!(back.xmm[..8], sse.xmm[..8]);
         }
 
+        /// Every instruction that loads the x87 control word drops its
+        /// reserved bits (`fpu::cw::loaded`).
+        ///
+        /// The pairs are what an AMD Zen 5 part read back with `FNSTCW`
+        /// after each of the five loads, which agreed on every value.
+        #[test]
+        fn a_loaded_control_word_keeps_no_reserved_bit() {
+            /// A one-byte-opcode x87 instruction on `[AREA]`.
+            fn x87(op: u8, reg: u8) -> Vec<u8> {
+                let mut out = alloc::vec![op, (reg << 3) | 0b101];
+                out.extend_from_slice(&(AREA as u32).to_le_bytes());
+                out
+            }
+            let cases = [
+                (0xffffu16, 0x1f7fu16),
+                (0x0000, 0x0040),
+                (0x39f5, 0x1975),
+                (0x037f, 0x037f),
+                (0xe0c0, 0x0040),
+                (0x1000, 0x1040),
+            ];
+            for (loaded, kept) in cases {
+                let word = loaded.to_le_bytes();
+                // FLDCW.
+                let pc = xpc();
+                pc.write(AREA, &word);
+                assert_eq!(exec(&pc, &x87(0xd9, 5)), None);
+                assert_eq!(pc.cpu.x87().control, kept, "FLDCW {loaded:04x}");
+                // FNSTENV, then FLDENV of the edited image.
+                let pc = xpc();
+                assert_eq!(exec(&pc, &x87(0xd9, 6)), None);
+                pc.write(AREA, &word);
+                assert_eq!(exec(&pc, &x87(0xd9, 4)), None);
+                assert_eq!(pc.cpu.x87().control, kept, "FLDENV {loaded:04x}");
+                // FNSAVE, then FRSTOR.
+                let pc = xpc();
+                assert_eq!(exec(&pc, &x87(0xdd, 6)), None);
+                pc.write(AREA, &word);
+                assert_eq!(exec(&pc, &x87(0xdd, 4)), None);
+                assert_eq!(pc.cpu.x87().control, kept, "FRSTOR {loaded:04x}");
+                // FXSAVE, then FXRSTOR.
+                let pc = xpc();
+                assert_eq!(exec(&pc, &mem32(GRP15, 0, AREA)), None);
+                pc.write(AREA, &word);
+                assert_eq!(exec(&pc, &mem32(GRP15, 1, AREA)), None);
+                assert_eq!(pc.cpu.x87().control, kept, "FXRSTOR {loaded:04x}");
+                // XSAVE, then XRSTOR with the x87 component marked in use.
+                let pc = xpc();
+                let mut code = xsetbv(3);
+                code.extend(args(u64::MAX, 0));
+                code.extend(mem32(GRP15, 4, AREA));
+                assert_eq!(exec(&pc, &code), None);
+                pc.write(AREA, &word);
+                pc.write(AREA + 512, &[1]);
+                let mut code = args(u64::MAX, 0);
+                code.extend(mem32(GRP15, 5, AREA));
+                assert_eq!(exec(&pc, &code), None);
+                assert_eq!(pc.cpu.x87().control, kept, "XRSTOR {loaded:04x}");
+            }
+        }
+
         #[test]
         fn the_legacy_region_is_fxsaves_image_byte_for_byte() {
             // *Intel SDM* volume 1 §13.4.1: the legacy region "has the same

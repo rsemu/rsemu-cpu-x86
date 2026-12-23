@@ -87,7 +87,7 @@
 
 use super::Features;
 use super::exec::{Ex, Exec, Fault, State, VEC_NM, VEC_UD};
-use super::fpu::{X87, mxcsr};
+use super::fpu::{X87, cw, mxcsr};
 use super::isa::{Fields, Op};
 use super::prot::{cr0, cr4, xcr0};
 use rsemu_float::x87::F80;
@@ -464,7 +464,7 @@ pub(super) fn restore(
     if rfbm & xcr0::X87 != 0 {
         let mut x = X87::new();
         if xstate_bv & xcr0::X87 != 0 {
-            x.control = w(0);
+            x.control = cw::loaded(w(0));
             x.status = w(2);
             x.last_op = w(6);
             if wide {
