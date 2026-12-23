@@ -98,7 +98,7 @@ use rsemu_core::exec::{Access as ExitAccess, Exit, ExitReason};
 use rsemu_core::rand::Stream;
 use rsemu_core::sched::{Stops, TickCursor};
 use rsemu_core::space::{
-    AccessCache, AccessPurpose, AddressSpace, DirectSpan, MemAttrs, Perms, ReadCache,
+    AccessCache, AccessPurpose, AddressSpace, DirectSpan, MemAttrs, MemResult, Perms, ReadCache,
 };
 use rsemu_core::value::{Endian, Width};
 
@@ -1028,7 +1028,9 @@ impl State {
 /// lost and a lock held for ever. So a locked instruction's write of the
 /// location it last read stores only if the location still holds that
 /// value, as one host compare-exchange where it is plain RAM
-/// (`SpaceView::compare_exchange_ram`); when it does not, the write is not
+/// (`SpaceView::compare_exchange_ram`) — and where the store cannot make
+/// that of the operand's width, its bytes checked as a unit and then stored
+/// ([`Exec::locked_write_bytes`]); when it does not, the write is not
 /// made, `lost` is set, and the instruction is executed again with the
 /// register file it was executed with. Under the bus lock
 /// nothing else changes the location, so on one host thread the first
@@ -1037,6 +1039,10 @@ impl State {
 struct LockWatch {
     /// The last read: post-A20 physical address, size, value.
     last: Option<(u64, u8, u64)>,
+    /// The last read that lay on two pages and was made a byte at a time
+    /// ([`Exec::linear_read_split`]): where each byte is, how many, and the
+    /// value. `last` is then only its final byte.
+    split: Option<([u64; 8], u8, u64)>,
     /// A write found the location changed since it was read.
     lost: bool,
 }
@@ -2373,9 +2379,15 @@ impl<'a> Exec<'a> {
             return false;
         }
         let mem = self.mem;
-        let exchanged = mem.try_view().and_then(|view| {
-            view.compare_exchange_ram(addr, width, expected, value & Self::mask(size))
-        });
+        let value = value & Self::mask(size);
+        let exchanged = mem
+            .try_view()
+            .and_then(|view| view.compare_exchange_ram(addr, width, expected, value));
+        // Not one host operation: the bytes, checked as a unit.
+        let exchanged = match exchanged {
+            None if size > 1 => Self::locked_write_bytes(mem, addr, size, expected, value),
+            other => other,
+        };
         match exchanged {
             None => false,
             Some(Ok(true)) => true,
@@ -2389,6 +2401,68 @@ impl<'a> Exec<'a> {
                 true
             }
         }
+    }
+
+    /// [`Exec::locked_write`] for an operand wider than a byte that the
+    /// store cannot compare and exchange as one host operation: one that is
+    /// not naturally aligned, and any at all in a build without `ram-wide`
+    /// (`RamStore::update_value`).
+    ///
+    /// Left to the plain write, such a store was not checked against its
+    /// load at all, and a sibling's plain store that landed in between was
+    /// overwritten — the lost spinlock release [`LockWatch`] exists to
+    /// prevent, for every lock word in a build without `ram-wide`.
+    ///
+    /// So it is checked a byte at a time, and **as a unit**: every byte is
+    /// first compared with what was read, by an exchange of the byte with
+    /// itself, and only when all of them still hold it is any of them
+    /// stored. A change found by that pass leaves memory exactly as the
+    /// sibling made it, and the instruction is made again. On one host
+    /// thread nothing can come between the two passes, so that is the whole
+    /// of it. With siblings on other host threads a plain store can still
+    /// land between them; the second pass stores each byte only over the
+    /// value that was read, and if it meets a byte that changed it puts the
+    /// bytes it had stored back — each only if it still holds what was just
+    /// stored there — and the instruction is made again. What that cannot
+    /// give is what no byte-at-a-time store can: another processor may load
+    /// the operand while the second pass is half-way, which is the tearing
+    /// `ram-wide` is there to remove (`rsemu_core::space::buslock`, "Tearing
+    /// on the byte fallback").
+    ///
+    /// `None`, with nothing changed, when some byte is not plain writable
+    /// RAM: the write is made the old way.
+    #[cold]
+    #[inline(never)]
+    fn locked_write_bytes(
+        mem: &AddressSpace,
+        addr: u64,
+        size: u8,
+        expected: u64,
+        value: u64,
+    ) -> Option<MemResult<bool>> {
+        let view = mem.try_view()?;
+        let byte = |of: u64, i: u8| (of >> (8 * u32::from(i))) & 0xff;
+        let at = |i: u8| addr.wrapping_add(u64::from(i));
+        for i in 0..size {
+            let held = byte(expected, i);
+            match view.compare_exchange_ram(at(i), Width::U8, held, held)? {
+                Ok(true) => {}
+                other => return Some(other),
+            }
+        }
+        for i in 0..size {
+            let stored =
+                view.compare_exchange_ram(at(i), Width::U8, byte(expected, i), byte(value, i));
+            if let Some(Ok(true)) = stored {
+                continue;
+            }
+            for j in 0..i {
+                let _ =
+                    view.compare_exchange_ram(at(j), Width::U8, byte(value, j), byte(expected, j));
+            }
+            return Some(stored.unwrap_or(Ok(false)));
+        }
+        Some(Ok(true))
     }
 
     /// The access width for a byte count.
@@ -2660,6 +2734,13 @@ impl<'a> Exec<'a> {
             let phys = self.translate(addr, false, user)?;
             value |= self.phys_read(phys, 1) << (8 * i);
             self.bus_check(addr, paging::Access::data(false, user))?;
+            if let Some(watch) = self.lock_watch.as_mut() {
+                let (at, _, _) = watch.split.get_or_insert(([0; 8], size, 0));
+                at[i as usize] = phys;
+            }
+        }
+        if let Some((_, _, read)) = self.lock_watch.as_mut().and_then(|w| w.split.as_mut()) {
+            *read = value;
         }
         Ok(value)
     }
@@ -2736,11 +2817,62 @@ impl<'a> Exec<'a> {
             self.store_probe(lin, phys[0], user)?;
             self.store_probe(self.linear_byte(lin, near), phys[near as usize], user)?;
         }
+        // A locked instruction's store of the operand it loaded: not made
+        // at all if a sibling has changed any byte of it since.
+        if self.lock_watch.is_some() && self.locked_split_lost(&phys, size) {
+            return Ok(());
+        }
         for i in 0..u64::from(size) {
             self.phys_write(phys[i as usize], 1, (value >> (8 * i)) & 0xff);
             self.bus_check(self.linear_byte(lin, i), paging::Access::data(true, user))?;
         }
         Ok(())
+    }
+
+    /// Whether a locked instruction's store to the `size` bytes at `phys`,
+    /// which lie on two pages, has lost to a sibling's: it is of the operand
+    /// the instruction last loaded ([`LockWatch::split`]) and some byte no
+    /// longer holds what was loaded. Nothing is stored either way; a store
+    /// that has lost is not made, and the instruction is made again.
+    ///
+    /// The bytes are compared as a unit before any is stored, as
+    /// [`Exec::locked_write_bytes`] compares them, and then stored by the
+    /// plain writes of the caller — which, unlike that function's second
+    /// pass, a sibling on another host thread can still slip a store in
+    /// front of. A locked operand on two pages is the split lock every
+    /// operating system tells its programs not to make, and on one host
+    /// thread the comparison is exact.
+    #[cold]
+    #[inline(never)]
+    fn locked_split_lost(&mut self, phys: &[u64; 8], size: u8) -> bool {
+        let Some(watch) = self.lock_watch.as_mut() else {
+            return false;
+        };
+        let Some((at, read, expected)) = watch.split.take() else {
+            return false;
+        };
+        let bytes = usize::from(size.min(8));
+        if read != size || at[..bytes] != phys[..bytes] {
+            return false;
+        }
+        let Some(view) = self.mem.try_view() else {
+            return false;
+        };
+        for (i, &phys) in phys[..bytes].iter().enumerate() {
+            let held = (expected >> (8 * i)) & 0xff;
+            let addr = (phys & !0xffff_ffffu64) | (phys & u64::from(self.lines.a20_mask()));
+            match view.compare_exchange_ram(addr, Width::U8, held, held) {
+                Some(Ok(true)) => {}
+                Some(Ok(false)) => {
+                    watch.lost = true;
+                    return true;
+                }
+                // Not plain RAM, or past its end: the plain writes' to make
+                // and to have refused.
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// An unpaged store that lies on two pages, for a host that takes faults:
