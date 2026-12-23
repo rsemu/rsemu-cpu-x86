@@ -2305,6 +2305,24 @@ impl<'a> Exec<'a> {
         self.page_fault(lin, access, error == BusError::Protected, nx)
     }
 
+    /// The read a locked instruction's store will be checked against, for a
+    /// page-table walk to put back ([`Exec::lock_rewatch`]) when it is done
+    /// making reads of its own. `None` outside a locked instruction and
+    /// before its first read.
+    #[inline]
+    pub(super) fn lock_watched(&self) -> Option<(u64, u8, u64)> {
+        self.lock_watch.as_ref().and_then(|watch| watch.last)
+    }
+
+    /// Put back what [`Exec::lock_watched`] returned: the walk in between
+    /// read and wrote page-table entries, and they are not the operand.
+    #[inline]
+    pub(super) fn lock_rewatch(&mut self, operand: Option<(u64, u8, u64)>) {
+        if let Some(watch) = self.lock_watch.as_mut() {
+            watch.last = operand;
+        }
+    }
+
     /// A locked instruction's write of `addr`, if it is of the location the
     /// instruction last read ([`LockWatch`]): stored only if it still holds
     /// what was read, and `true` — the write is accounted for — whether or

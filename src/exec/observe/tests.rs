@@ -1038,6 +1038,7 @@ fn detaching_stops_the_reports() {
     assert!(log.is_empty());
 }
 
+mod locked;
 mod wide;
 
 #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]

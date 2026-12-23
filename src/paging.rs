@@ -996,6 +996,16 @@ impl Exec<'_> {
             // can see when it does.
         }
 
+        // A locked instruction's store is checked against the last read it
+        // made of its operand (`LockWatch`), and the walk for that store —
+        // made when the page's dirty bit has still to be set, or its entry
+        // has left the buffer — reads the tables in between. Those reads are
+        // the processor's own, so the operand's is kept aside and put back
+        // once the walk is over; left displaced, the store would go out
+        // unchecked, over whatever a sibling's plain store had put there
+        // since the load.
+        let operand = self.lock_watched();
+
         let walked = {
             let mut read = |addr: u64, width: u8| -> u64 { self.phys_read(addr, width) };
             match walk(t, linear, &mut read) {
@@ -1053,6 +1063,7 @@ impl Exec<'_> {
         // and has already been charged.
         #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
         self.refresh_shadow(access, linear, walked.phys, true);
+        self.lock_rewatch(operand);
         Ok(walked.phys)
     }
 
