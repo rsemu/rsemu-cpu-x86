@@ -524,6 +524,63 @@ fn an_extended_state_save_that_page_faults_past_its_header_writes_nothing() {
 }
 
 #[test]
+fn a_byte_masked_store_onto_a_refused_page_writes_nothing() {
+    // `maskmovdqu xmm1, xmm2` and `maskmovq mm1, mm2` at `[DS:rDI]`, the
+    // window four bytes before the edge: bytes 0 and 2 are selected before
+    // it and byte 6 after.
+    for world in [World::Pm16, World::Pm32, World::Long] {
+        for code in [&[0x66, 0x0f, 0xf7, 0xca][..], &[0x0f, 0xf7, 0xca][..]] {
+            for how in [Refusal::Unmapped, Refusal::ReadOnly] {
+                let what = alloc::format!("{} bytes, {world:?}, {how:?}", code.len());
+                let pc = world.build();
+                let (_, code_at) = world.origin();
+                load(&pc, code_at, &[code]);
+                let mut regs = pc.regs();
+                regs.rdi = match world {
+                    World::Pm16 => world.edge() - DATA16 - 4,
+                    _ => world.edge() - 4,
+                };
+                pc.cpu.set_regs(regs);
+                {
+                    let mut session = pc.cpu.session.lock();
+                    session.state.sse.xmm[1] = [0x0807_0605_0403_0201, 0];
+                    session.state.sse.xmm[2] = [0x0080_0000_0080_0080, 0];
+                    session.state.x87.set_mm(1, 0x0807_0605_0403_0201);
+                    session.state.x87.set_mm(2, 0x0080_0000_0080_0080);
+                }
+                let edge = world.edge_physical();
+                pc.write(edge - 0x1000, &[0xee; 0x2000]);
+                let mapping = refuse(&pc, edge, how);
+                let before = snapshot(&pc, world);
+                let log = watch_all(&pc);
+                let (_, exit) = pc.cpu.step_to_exit();
+                let exit = exit.unwrap_or_else(|| panic!("{what}: no fault"));
+                let present = if how == Refusal::ReadOnly { PRESENT } else { 0 };
+                assert_eq!(fault_of(&exit), (14, present | WRITE), "{what}");
+                assert_eq!(exit.address, world.edge() + 2, "{what}: the selected byte");
+                assert!(before == snapshot(&pc, world), "{what}: torn");
+                assert!(log.is_empty(), "{what}: {:?}", log.snapshot());
+
+                pc.cpu
+                    .space()
+                    .unwrap()
+                    .topology()
+                    .unmap(mapping)
+                    .expect("the mapping is there");
+                let (_, exit) = pc.cpu.step_to_exit();
+                assert_eq!(exit, None, "{what}: the page is there now");
+                let seen: Vec<(u64, Option<u64>)> = log
+                    .take()
+                    .iter()
+                    .map(|a| (a.address() + 4 - world.edge(), a.value()))
+                    .collect();
+                assert_eq!(seen, [(0, Some(1)), (2, Some(3)), (6, Some(7))], "{what}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_store_whose_first_page_is_refused_names_its_first_byte_and_leaves_the_second_alone() {
     // The refused page is the one the store starts on; the page after it is
     // ordinary RAM.

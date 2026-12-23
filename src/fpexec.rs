@@ -72,7 +72,7 @@ use rsemu_float::elementary;
 use rsemu_float::x87::{self as f80, F80, Precision, RoundedResult, rounded};
 use rsemu_float::{B32, B64, Category, Env, Flags, Round, binary};
 
-use super::exec::{Ex, Exec, Fault, VEC_MF, VEC_NM, VEC_UD, VEC_XM};
+use super::exec::{Ex, Exec, Fault, VEC_GP, VEC_MF, VEC_NM, VEC_SS, VEC_UD, VEC_XM};
 use super::flags;
 use super::fpu::{X87, cw, mxcsr, sw};
 use super::isa::{Arg, Fields, Op, seg};
@@ -1967,34 +1967,22 @@ impl Exec<'_> {
                 let v = self.state.sse.get(reg);
                 return self.sse_write_rm(f, Arg::Wx, true, v);
             }
-            // A byte-masked store to an implicit address: `[DS:rDI]` at the
-            // address size, the segment overridable, and only the bytes of
-            // `reg` whose byte in the `r/m` mask has its top bit set are
-            // written (*Intel SDM* volume 2, `MASKMOVDQU`). Register form
-            // only, and no alignment requirement. The bytes go out one at a
-            // time in ascending order, so a fault part-way leaves the earlier
-            // ones written: the manual does not order a masked store's
-            // accesses, so no guest can rely on any other outcome.
+            // A byte-masked store to an implicit address
+            // ([`Exec::masked_byte_store`]). Register form only, and no
+            // alignment requirement.
             Op::MASKMOVDQU => {
                 if !register_form {
                     return Err(Fault::bare(VEC_UD));
                 }
                 let data = self.state.sse.get(reg);
                 let mask = self.state.sse.get(f.rm_num());
-                let sr = f.segment(seg::DS);
-                let regs = &self.state.regs;
-                let base = match f.addrsize {
-                    2 => u64::from(regs.word(7)),
-                    4 => u64::from(regs.dword(7)),
-                    _ => regs.rdi,
-                };
-                for i in 0..16 {
-                    if byte_lane(mask, i) & 0x80 != 0 {
-                        let off = base.wrapping_add(i as u64);
-                        self.write_mem(sr, off, 1, u64::from(byte_lane(data, i)))?;
-                    }
+                let mut bytes = [0u8; 16];
+                let mut selected = 0u16;
+                for (i, byte) in bytes.iter_mut().enumerate() {
+                    *byte = byte_lane(data, i);
+                    selected |= u16::from(byte_lane(mask, i) >> 7) << i;
                 }
-                return Ok(());
+                return self.masked_byte_store(f, &bytes, selected);
             }
             // The two that cross between an `XMM` register and a general one.
             Op::PMOVMSKB => {
@@ -2052,6 +2040,77 @@ impl Exec<'_> {
             packed(op, dst, src, f.imm as u8)
         };
         self.state.sse.set(reg, out);
+        Ok(())
+    }
+
+    /// `MASKMOVDQU` and `MASKMOVQ`: store the bytes of `data` whose bit in
+    /// `selected` is set to the operand at `[DS:rDI]` — `DI`, `EDI` or `RDI`
+    /// by the address size, the segment overridable — and leave the others
+    /// alone (*Intel SDM* volume 2, `MASKMOVDQU` and `MASKMOVQ`; *AMD APM*
+    /// volume 4, the same pages).
+    ///
+    /// # The operand is the whole window
+    ///
+    /// The destination is a memory operand of `data.len()` bytes whatever
+    /// the mask selects, and the segment's checks are an operand's: both
+    /// manuals list `#GP(0)` — `#SS(0)` through the stack segment — for an
+    /// illegal effective address, a segment that may not be written and a
+    /// null selector, Intel adding "(even if mask is all 0s)". So a window
+    /// that runs past the segment limit is refused before anything is
+    /// stored, and so is one that runs off the top of the offsets: with a
+    /// 16-bit address size `DI = 0xFFF8` names sixteen bytes of which eight
+    /// are past offset `0xFFFF`, which is "any part of the operand lies
+    /// outside the effective address space from 0 to FFFFH" where the limit
+    /// is `0xFFFF`, and with a 32-bit one a window that would carry out of
+    /// bit 31 is past every limit. The offset does **not** wrap back to
+    /// zero within the window, as no operand's does: where a segment's
+    /// limit admits offsets above `0xFFFF`, a 16-bit `DI` near the top
+    /// names bytes that continue above it.
+    ///
+    /// In 64-bit mode there are no limits and the check is the canonical
+    /// one, made of the window's first byte and of its last. A window at
+    /// the very top of the address space continues at zero, where linear
+    /// addresses wrap, and both ends are canonical.
+    ///
+    /// # Faults in the pages, and no torn store
+    ///
+    /// Only a selected byte is accessed, so only a page a selected byte
+    /// lies on can fault — the manuals leave a page fault for an unselected
+    /// byte to the implementation ("Exceptions associated with addressing
+    /// memory and page faults may still be signaled (implementation
+    /// dependent)"), and not faulting is what lets the instruction be used
+    /// at the edge of a mapping. Every such page is checked for a store
+    /// before the first byte is stored, so a fault, or an address space's
+    /// refusal, leaves memory as it was.
+    pub(super) fn masked_byte_store(&mut self, f: &Fields, data: &[u8], selected: u16) -> Ex<()> {
+        let sr = f.segment(seg::DS);
+        let regs = &self.state.regs;
+        let base = match f.addrsize {
+            2 => u64::from(regs.word(7)),
+            4 => u64::from(regs.dword(7)),
+            _ => regs.rdi,
+        };
+        let len = data.len() as u64;
+        let first = self.seg_linear(sr, base, len, true)?;
+        if self.sixty_four() && !super::prot::canonical(first.wrapping_add(len - 1)) {
+            let vector = if sr == seg::SS { VEC_SS } else { VEC_GP };
+            return Err(Fault::coded(vector, 0));
+        }
+        let wanted =
+            |i: usize| (selected >> i) & 1 != 0 && i < data.len() && i < u16::BITS as usize;
+        // One check a page: the first selected byte on it.
+        let mut checked = None;
+        for i in (0..data.len()).filter(|&i| wanted(i)) {
+            let off = base.wrapping_add(i as u64);
+            let page = self.seg_linear(sr, off, 1, true)? >> 12;
+            if checked != Some(page) {
+                self.require_writable(sr, off, 1)?;
+                checked = Some(page);
+            }
+        }
+        for i in (0..data.len()).filter(|&i| wanted(i)) {
+            self.write_mem(sr, base.wrapping_add(i as u64), 1, u64::from(data[i]))?;
+        }
         Ok(())
     }
 

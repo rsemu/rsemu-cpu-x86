@@ -657,8 +657,17 @@ fn a_masked_vector_move_over_the_end_of_a_mapping_faults_only_for_a_wanted_eleme
         } else {
             assert!(exit.is_none(), "{what}: nothing wanted is unmapped");
         }
-        // Either way the two elements in the mapped page were moved, and
-        // they are all that is reported.
+        // A store that faults has stored nothing: every wanted element is
+        // checked before the first is written.
+        if store && wanted_past_the_edge {
+            assert_eq!(brief(&log.take()), [], "{what}");
+            assert_eq!(pc.read32(EDGE_PHYSICAL), 0xa4a3_a2a1, "{what}: torn");
+            assert_eq!(pc.read32(EDGE_PHYSICAL + 4), 0xb4b3_b2b1, "{what}: torn");
+            continue;
+        }
+        // Otherwise the two elements in the mapped page were moved, and
+        // they are all that is reported — the loads of a load that then
+        // faulted included, since they were made.
         let expected: [Brief; 2] = if store {
             [
                 (Store, at::CODE0, EDGE, 4, Some(0x11)),
@@ -708,8 +717,8 @@ fn a_byte_masked_store_reports_one_record_a_byte_it_writes() {
     }
     assert_eq!(now, [0x01, 0xee, 0xee, 0x04, 0xee, 0xee, 0xee, 0x08]);
 
-    // MASKMOVDQU in 64-bit mode over the end of a mapping: the bytes before
-    // the first one that faults are in memory, and are what is reported.
+    // MASKMOVDQU in 64-bit mode over the end of a mapping: a selected byte
+    // past it faults, and none of the bytes before it has been stored.
     const EDGE: u64 = UNMAPPED - 4;
     const EDGE_PHYSICAL: u64 = ALIASED + 0x20_0000 - 4;
     let pc = long();
@@ -727,15 +736,8 @@ fn a_byte_masked_store_reports_one_record_a_byte_it_writes() {
     let exit = exit.expect("the fifth byte faults");
     assert_eq!(fault_of(&exit).0, VEC_PF);
     assert_eq!((exit.address, exit.access), (UNMAPPED, Access::Write));
-    assert_eq!(
-        brief(&log.take()),
-        [
-            (Store, at::CODE0, EDGE, 1, Some(0x01)),
-            (Store, at::CODE0, EDGE + 2, 1, Some(0x03)),
-            (Store, at::CODE0, EDGE + 3, 1, Some(0x04)),
-        ]
-    );
-    assert_eq!(pc.read32(EDGE_PHYSICAL), 0x0403_ee01);
+    assert_eq!(brief(&log.take()), []);
+    assert_eq!(pc.read32(EDGE_PHYSICAL), 0xeeee_eeee);
 }
 
 /// [`pm16`] with the data segment cut to 4 KiB and the stack segment to

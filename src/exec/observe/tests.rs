@@ -1039,6 +1039,7 @@ fn detaching_stops_the_reports() {
 }
 
 mod locked;
+mod masked;
 mod refused;
 mod scheduled;
 mod wide;

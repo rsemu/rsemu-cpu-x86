@@ -707,8 +707,10 @@ impl Exec<'_> {
     /// fault on it — the architecture's guarantee, which is what makes the
     /// instruction usable at the edge of a mapping (*Intel SDM* volume 2,
     /// `VMASKMOV`: "Faults occur only due to mask-bit required memory
-    /// accesses"). So the elements are transferred one at a time. Memory
-    /// operands only, and no alignment requirement.
+    /// accesses"). So the elements are transferred one at a time — a store's
+    /// after every selected one has been checked, so that one that faults
+    /// has stored nothing. Memory operands only, and no alignment
+    /// requirement.
     fn vex_maskmov(&mut self, f: &Fields, wide: bool) -> Ex<()> {
         if f.modrm.is_some_and(ModRm::is_register) {
             return Err(Fault::bare(VEC_UD));
@@ -744,6 +746,20 @@ impl Exec<'_> {
             Ok(())
         } else {
             let data = flat(self.ymm(f.reg_num()));
+            // Every selected element is checked for a store before any is
+            // stored, so a fault on a later one leaves the earlier ones
+            // unwritten: one check a page, and both pages of an element
+            // that lies on two.
+            let mut checked = None;
+            for i in (0..count).filter(|&i| selected(i)) {
+                let at = off.wrapping_add((i * usize::from(size)) as u64);
+                let lin = self.seg_linear(sr, at, u64::from(size), true)?;
+                let last = lin.wrapping_add(u64::from(size) - 1) >> 12;
+                if checked != Some(lin >> 12) || last != lin >> 12 {
+                    self.require_writable(sr, at, u64::from(size))?;
+                    checked = Some(last);
+                }
+            }
             for i in 0..count {
                 if selected(i) {
                     let at = off.wrapping_add((i * usize::from(size)) as u64);

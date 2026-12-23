@@ -71,7 +71,7 @@ use super::fpu::X87;
 
 use super::exec::{Ex, Exec, Fault, VEC_MF, VEC_NM, VEC_UD};
 use super::fpexec::{is_shift, packed, shift_lanes};
-use super::isa::{Arg, Extension, Fields, Insn, ModRm, Op, seg};
+use super::isa::{Arg, Extension, Fields, Insn, ModRm, Op};
 use super::prot::{cr0, cr4};
 use super::simd::ssse3;
 
@@ -236,27 +236,13 @@ impl Exec<'_> {
             // The byte-masked store to `[DS:rDI]`, as `MASKMOVDQU` but eight
             // bytes wide (*Intel SDM* volume 2, `MASKMOVQ`).
             Op::MASKMOVQ => {
-                let data = self.state.x87.mm(mreg);
-                let mask = self.state.x87.mm(mrm);
-                let sr = f.segment(seg::DS);
-                let regs = &self.state.regs;
-                let base = match f.addrsize {
-                    2 => u64::from(regs.word(7)),
-                    4 => u64::from(regs.dword(7)),
-                    _ => regs.rdi,
-                };
-                let wrap = match f.addrsize {
-                    2 => 0xffff,
-                    4 => 0xffff_ffff,
-                    _ => u64::MAX,
-                };
-                for i in 0..8u64 {
-                    if (mask >> (8 * i + 7)) & 1 != 0 {
-                        let off = base.wrapping_add(i) & wrap;
-                        self.write_mem(sr, off, 1, (data >> (8 * i)) & 0xff)?;
-                    }
+                let data = self.state.x87.mm(mreg).to_le_bytes();
+                let mask = self.state.x87.mm(mrm).to_le_bytes();
+                let mut selected = 0u16;
+                for (i, byte) in mask.iter().enumerate() {
+                    selected |= u16::from(byte >> 7) << i;
                 }
-                Ok(())
+                self.masked_byte_store(f, &data, selected)
             }
 
             // -- Between an `MM` register and a general one ----------------
