@@ -10,6 +10,27 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.9](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.8...v0.4.9) - 2026-12-23
+
+### Added
+
+- *(cpu-x86)* let the embedder supply the time-stamp counter and share it between cores
+
+### Fixed
+
+- *(cpu-x86)* shift a 16-bit SHLD or SHRD by sixteen and more as a processor does
+- *(cpu-x86)* clear the word on a 16-bit BSWAP and leave the rest of the register
+- *(cpu-x86)* keep no reserved bit of a loaded x87 control word
+- *(cpu-x86)* refuse a misaligned sixteen-byte operand of every legacy SSE instruction
+- *(cpu-x86)* push every item of a multiple push or none, and leave the x87 unit alone on a fault
+- *(cpu-x86)* treat the MASKMOVDQU and MASKMOVQ window as one operand, and store none of it on a fault
+- *(cpu-x86)* check a wide locked store against its load where it is not one host exchange
+- *(cpu-x86)* refuse an XSAVE area whole before any of it is written
+
+### Other
+
+- *(cpu-x86)* keep the x87 unit for an MMX instruction only where it can fault
+- *(cpu-x86)* hold instruction fetch to the observer contract and to a refusing address space
 ## [0.4.8](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.7...v0.4.8) - 2026-12-23
 
 ### Added
