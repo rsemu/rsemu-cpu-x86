@@ -4242,7 +4242,9 @@ impl<'a> Exec<'a> {
         // operands are what route it here, with MMX's gates and its x87 side
         // effects.
         if insn.is_mmx() {
-            return self.x87_kept(true, |this| this.mmx_instruction(f));
+            // `MASKMOVQ`'s memory operand is implicit.
+            let memory = insn.op == Op::MASKMOVQ || f.modrm.is_some_and(|m| !m.is_register());
+            return self.x87_kept(memory, |this| this.mmx_instruction(f));
         }
         if insn.op.is_simd() {
             return self.sse_instruction(f);
