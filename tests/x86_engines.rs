@@ -480,3 +480,136 @@ fn a_snapshot_crosses_from_one_engine_to_the_other_and_carries_on_the_same() {
     );
     assert_eq!(hashes(&mut fresh, 20, 5), hashes(&mut jit, 20, 5));
 }
+
+// ---------------------------------------------------------------------------
+// An access observer stopping a core the machine runs
+// ---------------------------------------------------------------------------
+
+/// The observer a debugger's write watchpoint attaches: counts the stores it
+/// is shown and asks the core to stop for every `every`th.
+#[derive(Debug)]
+struct EveryNth {
+    every: u64,
+    seen: std::sync::atomic::AtomicU64,
+}
+
+impl rsemu_core::exec::observe::AccessObserver for EveryNth {
+    fn access(
+        &self,
+        access: &rsemu_core::exec::observe::MemAccess,
+    ) -> rsemu_core::exec::observe::Verdict {
+        use rsemu_core::exec::observe::Verdict;
+        assert!(access.is_store(), "the set names stores only");
+        let seen = self.seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if seen.is_multiple_of(self.every) {
+            Verdict::Stop
+        } else {
+            Verdict::Continue
+        }
+    }
+}
+
+/// Where the guest's scratch word is, and its one store to it.
+const SCRATCH: u64 = 0x2000;
+const STORE: u64 = PROGRAM + 17;
+
+/// Run `engine`'s board in `world` with a store watch on the scratch word
+/// that stops every 300th store, through three stops, and return what a host
+/// can see at each: the exit, the register file, the cycle count, virtual
+/// time and the state hash.
+fn stops_of(
+    engine: &str,
+    world: World,
+) -> Vec<(
+    rsemu_core::exec::Exit,
+    Regs,
+    u64,
+    rsemu_core::clock::GlobalTime,
+    u64,
+)> {
+    use rsemu_core::exec::observe::{AccessKinds, AccessWatch, WatchSet};
+    use rsemu_core::exec::{Access, ExitReason};
+
+    let (mut machine, cpu) = board(engine, world, &format!("watch.{engine}"));
+    let index = machine
+        .devices()
+        .iter()
+        .position(|entry| entry.device().access_watch_kinds() == AccessKinds::ALL)
+        .expect("the core says it can observe");
+    let observer = Arc::new(EveryNth {
+        every: 300,
+        seen: std::sync::atomic::AtomicU64::new(0),
+    });
+    let mut set = WatchSet::new();
+    set.watch(AccessKinds::STORE, SCRATCH..SCRATCH + 4);
+    assert!(machine.attach_access_watch(index, Some(AccessWatch::new(set, observer.clone()))));
+
+    let mut out = Vec::new();
+    for nth in 1..=3u64 {
+        let mut stops = Vec::new();
+        for _ in 0..10_000 {
+            machine.run_quantum().expect("the machine advances");
+            stops = machine.take_access_stops();
+            if !stops.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(stops.len(), 1, "{engine}, {world:?}: stop {nth}");
+        let exit = stops[0].exit;
+        assert_eq!(stops[0].device, index);
+        assert_eq!(exit.reason, ExitReason::WATCH);
+        assert_eq!((exit.pc, exit.len), (STORE, 2), "the store, whole");
+        assert_eq!((exit.address, exit.access), (SCRATCH, Access::Write));
+        assert_eq!(exit.detail, 4, "its width");
+        // The round ended on that instruction: exactly `300 * nth` stores
+        // have been made, and the core stands on the load that follows.
+        let seen = observer.seen.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(seen, 300 * nth, "{engine}, {world:?}: nothing ran on");
+        let regs = cpu.regs();
+        assert_eq!(regs.rip, STORE + 2, "{engine}, {world:?}");
+        let stored = cpu
+            .space()
+            .expect("the core has its space")
+            .read(SCRATCH, Width::U32, MemAttrs::DEBUG)
+            .expect("RAM");
+        assert_eq!(stored, regs.rcx & 0xffff_ffff);
+        // Taken once.
+        assert!(machine.take_access_stops().is_empty());
+        assert_eq!(machine.devices()[index].device().take_access_stop(), None);
+        out.push((
+            exit,
+            regs,
+            cpu.cycles(),
+            machine.now(),
+            machine
+                .state_hash()
+                .expect("a deterministic machine hashes"),
+        ));
+    }
+
+    // Detached, the machine runs on and nothing stops it.
+    assert!(machine.attach_access_watch(index, None));
+    for _ in 0..50 {
+        machine.run_quantum().expect("the machine advances");
+    }
+    assert!(machine.take_access_stops().is_empty());
+    assert_eq!(
+        observer.seen.load(std::sync::atomic::Ordering::Relaxed),
+        900
+    );
+    out
+}
+
+#[test]
+fn an_observer_stops_the_machine_on_the_instruction_under_every_engine() {
+    for world in [World::Flat, World::Long] {
+        let want = stops_of("interp", world);
+        for engine in ["jit", "jit-host"] {
+            assert_eq!(
+                stops_of(engine, world),
+                want,
+                "{world:?}: `engine = \"{engine}\"` stopped somewhere `interp` did not"
+            );
+        }
+    }
+}

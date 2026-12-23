@@ -1039,6 +1039,7 @@ fn detaching_stops_the_reports() {
 }
 
 mod locked;
+mod scheduled;
 mod wide;
 
 #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]

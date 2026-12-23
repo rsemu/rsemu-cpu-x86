@@ -3038,6 +3038,12 @@ struct Session {
     /// Configuration, as `host` is: not in the snapshot and untouched by a
     /// reset. Boxed so that a core nobody watches carries one word of it.
     observe: Option<Box<Observing>>,
+    /// The [`ExitReason::WATCH`] exit a [`run_budget`](X86::run_budget) call
+    /// ended on, until [`Device::take_access_stop`] takes it: where the exit
+    /// goes when the scheduler is driving the core and `run` has only a tick
+    /// count to return. Neither guest state nor configuration — not saved,
+    /// and replaced by the next stop if nobody takes it.
+    access_stop: Option<Exit>,
 }
 
 /// An Intel 8086 or 8088 core.
@@ -3121,6 +3127,7 @@ impl X86 {
                     jit: None,
                     host: HostExits::default(),
                     observe: None,
+                    access_stop: None,
                 },
             ),
             pins: sync::Mutex::new(Vec::new()),
@@ -4009,6 +4016,7 @@ impl X86 {
             jit,
             host,
             observe,
+            access_stop: _,
         } = &mut *session;
         // Before the space is asked for, so a pulse on a core with no address
         // space yet is still folded into its state rather than left latched.
@@ -4120,6 +4128,7 @@ impl X86 {
                 jit,
                 host,
                 observe,
+                access_stop: _,
             } = &mut *session;
             let Some(memory) = memory.clone() else {
                 return (0, None, remaining);
@@ -4239,12 +4248,31 @@ impl X86 {
         let mut allowance = ticks - owed;
         let mut used = 0u64;
         while used < allowance {
-            let (n, _, room) = self.advance(allowance - used);
+            let (n, exit, room) = self.advance(allowance - used);
             // A write that started a timer: the device's new event is where
             // this budget now ends, and from here on it is an end like any
             // other — the first instruction boundary at or past it stops the
             // loop, under every engine, and the overrun is carried as debt.
             allowance = allowance.min(used.saturating_add(room));
+            // An access observer asked the core to stop
+            // (`core::exec::observe`, "Stopping a core the machine runs"):
+            // the instruction is complete, and this is where `run_to_exit`
+            // would have returned the exit. Here it is kept for
+            // `Device::take_access_stop`, the scheduling round is told to
+            // end on this instruction, and nothing more is executed — the
+            // budget ends here, short or with the overrun carried, exactly
+            // as it ends at an event an access moved in. Every other exit
+            // is dropped, as it always was: nothing asked this entry point
+            // for it. With no watch attached there is no such exit, and
+            // this is one test of a `None`.
+            if let Some(exit) = exit
+                && exit.reason == ExitReason::WATCH
+            {
+                used += n;
+                allowance = allowance.min(used);
+                self.access_stopped(exit);
+                break;
+            }
             if n == 0 {
                 // Halted with nothing pending, waiting for a Start-Up, held in
                 // INIT, shut down, or no address space. Either way retrying
@@ -4297,6 +4325,23 @@ impl X86 {
         // `ticks`, unless an access moved the end of the budget in: then the
         // lowered allowance, which the scheduler ends the round on.
         owed + allowance
+    }
+
+    /// Keep the `WATCH` exit a scheduled run ended on, and end this core's
+    /// turn at the instruction it names.
+    ///
+    /// The position is the one the core would publish now: `advance` has
+    /// already moved it past the instruction. A core no scheduler wired a
+    /// cursor into has no round to end, and just returns short.
+    #[cold]
+    #[inline(never)]
+    fn access_stopped(&self, exit: Exit) {
+        let mut session = self.session.lock();
+        session.access_stop = Some(exit);
+        if let Some(position) = session.position.as_ref() {
+            // Whatever it answers, nothing more is executed in this call.
+            let _ = position.cursor.end_turn(position.origin);
+        }
     }
 
     /// Let go of the round's stop view as a `run_budget` call returns: it
@@ -5286,6 +5331,18 @@ impl Device for X86 {
 
     fn attach_cursor(&self, cursor: TickCursor) {
         X86::attach_cursor(self, &cursor);
+    }
+
+    fn access_watch_kinds(&self) -> AccessKinds {
+        ExitingCore::observable_accesses(self)
+    }
+
+    fn attach_access_watch(&self, watch: Option<AccessWatch>) -> bool {
+        ExitingCore::set_access_watch(self, watch)
+    }
+
+    fn take_access_stop(&self) -> Option<Exit> {
+        self.session.lock().access_stop.take()
     }
 
     fn reset(&self, kind: ResetKind) {
