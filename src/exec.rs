@@ -2296,6 +2296,38 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// [`Exec::bus_check`] for an unpaged load, which is one bus read however
+    /// many pages it lies on: the fault names the first byte that was
+    /// refused rather than the load's first byte.
+    #[inline(always)]
+    fn bus_check_load(&mut self, lin: u64, size: u8, access: paging::Access) -> Ex<()> {
+        match self.refused {
+            None => Ok(()),
+            Some(error) => Err(self.load_fault(lin, size, access, error)),
+        }
+    }
+
+    /// [`Exec::bus_check_load`]'s fault, out of line.
+    ///
+    /// The address space refuses an access whole and does not say where. A
+    /// load on two pages is therefore asked for again a byte at its start:
+    /// if that is answered, it was the second page that refused — the
+    /// address a demand-paging host has to map, where naming the first
+    /// would have it map a page that is already there, and fault again.
+    #[cold]
+    #[inline(never)]
+    fn load_fault(&mut self, lin: u64, size: u8, access: paging::Access, error: BusError) -> Fault {
+        let mut at = lin;
+        if Self::crosses_page(lin, size) {
+            let mem = self.mem;
+            let first = self.masked(lin);
+            if mem.read(first, Width::U8, self.attrs).is_ok() {
+                at = self.linear_byte(lin, 0x1000 - (lin & 0xfff));
+            }
+        }
+        self.bus_fault(at, access, error)
+    }
+
     /// [`Exec::bus_check`]'s fault, out of line.
     #[cold]
     #[inline(never)]
@@ -2512,18 +2544,33 @@ impl<'a> Exec<'a> {
             return Ok(());
         }
         let lin = self.seg_linear(sr, offset, size, true)?;
-        if !self.state.sys.paging() {
+        let paging = self.state.sys.paging();
+        // A host that takes faults has an address space that refuses pages,
+        // and each page is asked whether it would take a store
+        // ([`Exec::store_probe`]).
+        let probe = self.exits(ExitReason::FAULT);
+        if !paging && !probe {
             return Ok(());
         }
         let user = self.cpl() == 3;
-        self.translate(lin, true, user)?;
-        let last = lin.wrapping_add(size - 1);
-        if (lin ^ last) & !0xfff != 0 {
-            // The first byte on the far page, which is the address a store
-            // faulting there would have reported in `CR2`.
-            self.translate(last & !0xfff, true, user)?;
+        let last = self.linear_byte(lin, size - 1);
+        // The first byte, then the first byte of each page after it — which
+        // is the address a store faulting there would have reported.
+        let mut at = lin;
+        loop {
+            let phys = if paging {
+                self.translate(at, true, user)?
+            } else {
+                at
+            };
+            if probe {
+                self.store_probe(at, phys, user)?;
+            }
+            if (at ^ last) & !0xfff == 0 {
+                return Ok(());
+            }
+            at = self.linear_byte(at & !0xfff, 0x1000);
         }
-        Ok(())
     }
 
     /// [`Exec::require_writable`] at the price a vector store can pay: the
@@ -2571,7 +2618,7 @@ impl<'a> Exec<'a> {
         let user = self.cpl() == 3;
         if !self.state.sys.paging() {
             let value = self.phys_read_inline(lin, size);
-            self.bus_check(lin, paging::Access::data(false, user))?;
+            self.bus_check_load(lin, size, paging::Access::data(false, user))?;
             return Ok(value);
         }
         if Self::crosses_page(lin, size) {
@@ -2638,6 +2685,9 @@ impl<'a> Exec<'a> {
     fn linear_write_inline(&mut self, lin: u64, size: u8, value: u64) -> Ex<()> {
         let user = self.cpl() == 3;
         if !self.state.sys.paging() {
+            if Self::crosses_page(lin, size) && self.exits(ExitReason::FAULT) {
+                return self.linear_write_probed(lin, size, value, user);
+            }
             self.phys_write_inline(lin, size, value);
             return self.bus_check(lin, paging::Access::data(true, user));
         }
@@ -2658,11 +2708,77 @@ impl<'a> Exec<'a> {
             let addr = self.linear_byte(lin, i);
             phys[i as usize] = self.translate(addr, true, user)?;
         }
+        // And, for a host whose address space refuses pages, both asked
+        // whether they would take a store before either is given one
+        // ([`Exec::store_probe`]).
+        if self.exits(ExitReason::FAULT) {
+            let near = 0x1000 - (lin & 0xfff);
+            self.store_probe(lin, phys[0], user)?;
+            self.store_probe(self.linear_byte(lin, near), phys[near as usize], user)?;
+        }
         for i in 0..u64::from(size) {
             self.phys_write(phys[i as usize], 1, (value >> (8 * i)) & 0xff);
             self.bus_check(self.linear_byte(lin, i), paging::Access::data(true, user))?;
         }
         Ok(())
+    }
+
+    /// An unpaged store that lies on two pages, for a host that takes faults:
+    /// both pages are asked whether they would take it before anything is
+    /// written, so one the address space refuses — a level-3 host's
+    /// unmapped or read-only page — leaves memory as it was and names the
+    /// first byte that was refused, which is what a handler has to map.
+    ///
+    /// Made as one bus write otherwise, the space wrote the bytes on the
+    /// first page before it refused the second, and the fault could only
+    /// name the store's first byte.
+    #[cold]
+    #[inline(never)]
+    fn linear_write_probed(&mut self, lin: u64, size: u8, value: u64, user: bool) -> Ex<()> {
+        let far = self.linear_byte(lin, 0x1000 - (lin & 0xfff));
+        self.store_probe(lin, lin, user)?;
+        self.store_probe(far, far, user)?;
+        self.phys_write(lin, size, value);
+        self.bus_check(lin, paging::Access::data(true, user))
+    }
+
+    /// Fault if the address space would refuse a store to physical address
+    /// `phys`, which is where linear address `lin` is — without storing
+    /// anything, charging anything or publishing a position.
+    ///
+    /// Only for a host that takes faults ([`ExitReason::FAULT`] in its
+    /// mask): nothing else is told about a refusal. The space has no way to
+    /// be asked, so the question is put as a store that changes nothing. On
+    /// plain writable RAM that is one host compare-exchange of the byte with
+    /// itself, atomic against a sibling's store. Anywhere else — a page that
+    /// is not mapped, one that is read-only, a device — the byte is read the
+    /// way a debugger reads it and written back the way the processor
+    /// writes, and the answer to that write is the answer; a device at the
+    /// far end of a store that straddles into it sees its own byte once
+    /// more.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn store_probe(&mut self, lin: u64, phys: u64, user: bool) -> Ex<()> {
+        let addr = self.masked(phys);
+        let mem = self.mem;
+        let exchanged = mem
+            .try_view()
+            .and_then(|view| view.compare_exchange_ram(addr, Width::U8, 0, 0));
+        let refusal = match exchanged {
+            Some(done) => done.err(),
+            None => match mem.read(addr, Width::U8, MemAttrs::DEBUG) {
+                Ok(byte) => mem.write(addr, Width::U8, byte, self.attrs).err(),
+                Err(error) => Some(error),
+            },
+        };
+        match refusal {
+            None => Ok(()),
+            Some(error) => {
+                self.state.faults = self.state.faults.wrapping_add(1);
+                self.state.last_fault = addr;
+                Err(self.bus_fault(lin, paging::Access::data(true, user), error))
+            }
+        }
     }
 
     /// Whether an access of `size` bytes at `lin` spans two pages.

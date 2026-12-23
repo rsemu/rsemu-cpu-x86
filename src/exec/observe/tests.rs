@@ -1039,6 +1039,7 @@ fn detaching_stops_the_reports() {
 }
 
 mod locked;
+mod refused;
 mod scheduled;
 mod wide;
 
@@ -1049,7 +1050,7 @@ mod engines {
     use rsemu_core::space::{AddressSpace, RamStore, Region};
 
     /// [`Pc`] around a core on `engine`, in the world `enter` puts it in.
-    fn on(engine: Engine, long: bool) -> Pc {
+    pub(super) fn on(engine: Engine, long: bool) -> Pc {
         // The world is built on an interpreted `Pc`, and its memory and
         // registers are then handed to a core on the engine under test.
         let model = if long { super::long() } else { pm32() };
