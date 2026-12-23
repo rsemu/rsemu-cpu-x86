@@ -4421,6 +4421,16 @@ impl<'a> Exec<'a> {
                 if f.opsize == 8 {
                     let value = self.state.regs.qword(index);
                     self.state.regs.set_qword(index, value.swap_bytes());
+                } else if f.opsize == 2 {
+                    // "When the BSWAP instruction references a 16-bit
+                    // register, the result is undefined" (*Intel SDM* volume
+                    // 2, `BSWAP`). What a processor does is clear the word
+                    // and leave every bit above it, the upper half of a
+                    // 64-bit register included — a 16-bit write of zero —
+                    // which is a 32-bit swap's low word when the upper word
+                    // was zero-extended in. Observed on an AMD Zen 5 part,
+                    // with and without `REX.B`.
+                    self.state.regs.set_word(index, 0);
                 } else {
                     let value = self.state.regs.dword(index);
                     self.state.regs.set_dword(index, value.swap_bytes());

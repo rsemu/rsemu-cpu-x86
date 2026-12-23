@@ -2775,8 +2775,8 @@ pub fn synthesize(form: u32, fields: u32) -> Vec<u8> {
             out
         }
         73 => vec![0x66, 0x0f, 0x40 | cc, 0xc0 | (reg << 3) | rm], // cmovcc r16
-        // `BSWAP` at a 16-bit operand is undefined in the manual and is a
-        // **doubleword** swap on the silicon, which `Exec` reproduces — so
+        // `BSWAP` at a 16-bit operand is undefined in the manual and
+        // **clears the word** on the silicon, which `Exec` reproduces — so
         // the frontend has to reproduce it too, and nothing checked that.
         74 => vec![0x66, 0x0f, 0xc8 | reg],
         // -- `MOVZX`/`MOVSX` from a **word** --------------------------------
@@ -3276,8 +3276,8 @@ pub fn synthesize64(form: u32, fields: u32) -> Vec<u8> {
         // `CBW` and `CWD` at sixteen bits: `AL`→`AX` and `AX`→`DX:AX`, the
         // half-width arm of `Plan::Cbw`'s table.
         76 => vec![0x66, if fields & 1 == 0 { 0x98 } else { 0x99 }],
-        // `BSWAP` at a 16-bit operand is undefined in the manual and is a
-        // doubleword swap on the silicon, which `Exec` reproduces.
+        // `BSWAP` at a 16-bit operand is undefined in the manual and
+        // clears the word on the silicon, which `Exec` reproduces.
         77 => vec![0x66, rex(false, 0, reg), 0x0f, 0xc8 | (reg & 7)],
         78 => {
             let mut out = grp16(0x83, ext, rm); // group 83 at sixteen bits

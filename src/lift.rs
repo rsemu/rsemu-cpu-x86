@@ -3425,12 +3425,17 @@ impl<'a> Lifter<'a> {
             }
             Plan::Bswap => {
                 let index = f.opcode_reg();
+                // The 16-bit size the manual leaves undefined is a word
+                // write of zero, as it is in `Exec` and on a processor.
+                if f.opsize == 2 {
+                    let zero = self.zero();
+                    self.write_reg(index, 2, false, zero);
+                    return Flow::Continue(next_eip);
+                }
                 let v = self.read_r(index);
                 let dst = self.b.temp(Type::I64);
-                // The lane is the operand: a doubleword swap at every operand
-                // size below eight — which is what `Exec` does, including at
-                // the 16-bit size the manual leaves undefined — and a quadword
-                // swap under `REX.W`.
+                // The lane is the operand: a doubleword swap at four bytes
+                // and a quadword swap under `REX.W`.
                 let lane = if f.opsize == 8 { 64 } else { 32 };
                 self.b.emit_raw(
                     Opcode::BSWAP,

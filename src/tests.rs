@@ -5495,6 +5495,26 @@ mod long_mode {
         assert_eq!(r.rax, 0xe306_9283);
     }
 
+    /// `BSWAP` of a 16-bit register — undefined in the manual — clears the
+    /// word and leaves the rest of the register, as a processor does: an AMD
+    /// Zen 5 part turns `1122334455667788` into `1122334455660000` in `RAX`,
+    /// `RBX` and `R8` alike.
+    #[test]
+    fn a_sixteen_bit_bswap_clears_the_word_and_keeps_the_rest() {
+        let mut code = alloc::vec![0x48, 0xb8]; // movabs rax, ...
+        code.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x89, 0xc3]); // mov rbx, rax
+        code.extend_from_slice(&[0x49, 0x89, 0xc0]); // mov r8, rax
+        code.extend_from_slice(&[0x66, 0x0f, 0xc8]); // bswap ax
+        code.extend_from_slice(&[0x66, 0x0f, 0xcb]); // bswap bx
+        code.extend_from_slice(&[0x66, 0x41, 0x0f, 0xc8]); // bswap r8w
+        code.push(0xf4);
+        let r = run64(&code).regs();
+        for value in [r.rax, r.rbx, r.qword(8)] {
+            assert_eq!(value, 0x1122_3344_5566_0000);
+        }
+    }
+
     /// Run `code` in 64-bit mode on a part with `features` and require that
     /// it raises `vector`, taken by a handler that halts.
     pub(super) fn faults64(features: Features, vector: u64, code: &[u8]) {
