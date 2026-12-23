@@ -13874,6 +13874,168 @@ mod v2 {
         faults(&v2pc(), 6, &[0x66, 0x0f, 0x38, 0x2a, 0xc1]);
     }
 
+    /// The legacy alignment rule, one instruction of every kind.
+    ///
+    /// Each row was run on a processor (an AMD Zen 5 part) with its memory
+    /// operand one byte off a sixteen-byte boundary: the first table raised
+    /// `#GP(0)` there and the second completed. The split is the manuals'
+    /// (*Intel SDM* volume 2 §2.4): a sixteen-byte operand of a legacy
+    /// encoding must be aligned, a narrower one need not be, and the
+    /// unaligned moves, `LDDQU` and the string compares are excused.
+    #[test]
+    fn a_legacy_sixteen_byte_operand_must_be_aligned() {
+        const ODD: u64 = DATA + 8;
+        let strict: &[&[u8]] = &[
+            &[0x0f, 0x54],             // andps
+            &[0x66, 0x0f, 0xf3],       // psllq xmm, m128
+            &[0x0f, 0x58],             // addps
+            &[0x66, 0x0f, 0x51],       // sqrtpd
+            &[0x0f, 0x14],             // unpcklps
+            &[0x66, 0x0f, 0x5a],       // cvtpd2ps
+            &[0x66, 0x0f, 0xfc],       // paddb
+            &[0x66, 0x0f, 0x60],       // punpcklbw
+            &[0xf2, 0x0f, 0x7c],       // haddps
+            &[0x66, 0x0f, 0xd0],       // addsubpd
+            &[0xf3, 0x0f, 0x12],       // movsldup
+            &[0xf3, 0x0f, 0x16],       // movshdup
+            &[0x66, 0x0f, 0x38, 0x00], // pshufb
+            &[0x66, 0x0f, 0x38, 0x1e], // pabsd
+            &[0x66, 0x0f, 0x38, 0x17], // ptest
+            &[0x66, 0x0f, 0x38, 0x10], // pblendvb
+            &[0x66, 0x0f, 0x38, 0x41], // phminposuw
+            &[0x66, 0x0f, 0x38, 0x28], // pmuldq
+            &[0x66, 0x0f, 0x38, 0x2b], // packusdw
+            &[0x66, 0x0f, 0x38, 0x29], // pcmpeqq
+            &[0x66, 0x0f, 0x38, 0x37], // pcmpgtq
+        ];
+        for bytes in strict {
+            let pc = v2pc();
+            set_xmm(&pc, &[(1, [3, 4])]);
+            write128(&pc, ODD, [5, 6]);
+            faults(&pc, 13, &mem(bytes, 1, ODD));
+            assert_eq!(xmm(&pc, 1), [3, 4], "{bytes:02x?} changed nothing");
+            // And the same instruction completes on an aligned operand.
+            let pc = v2pc();
+            write128(&pc, DATA, [5, 6]);
+            run(&pc, &mem(bytes, 1, DATA));
+        }
+        // The ones that carry an immediate.
+        let strict_imm: &[&[u8]] = &[
+            &[0x0f, 0xc2],             // cmpps
+            &[0x0f, 0xc6],             // shufps
+            &[0x66, 0x0f, 0x70],       // pshufd
+            &[0xf2, 0x0f, 0x70],       // pshuflw
+            &[0x66, 0x0f, 0x3a, 0x0f], // palignr
+            &[0x66, 0x0f, 0x3a, 0x08], // roundps
+            &[0x66, 0x0f, 0x3a, 0x40], // dpps
+            &[0x66, 0x0f, 0x3a, 0x42], // mpsadbw
+            &[0x66, 0x0f, 0x3a, 0x0c], // blendps
+        ];
+        for bytes in strict_imm {
+            let mut code = mem(bytes, 1, ODD);
+            code.push(0);
+            faults(&v2pc(), 13, &code);
+            let mut code = mem(bytes, 1, DATA);
+            code.push(0);
+            run(&v2pc(), &code);
+        }
+
+        let tolerant: &[&[u8]] = &[
+            &[0x0f, 0x10],             // movups load
+            &[0x66, 0x0f, 0x11],       // movupd store
+            &[0xf3, 0x0f, 0x6f],       // movdqu load
+            &[0xf3, 0x0f, 0x7f],       // movdqu store
+            &[0xf2, 0x0f, 0xf0],       // lddqu
+            &[0xf3, 0x0f, 0x58],       // addss m32
+            &[0xf2, 0x0f, 0x58],       // addsd m64
+            &[0x0f, 0x12],             // movlps m64
+            &[0x66, 0x0f, 0x16],       // movhpd m64
+            &[0xf3, 0x0f, 0x7e],       // movq m64
+            &[0x0f, 0x2f],             // comiss m32
+            &[0x0f, 0x5a],             // cvtps2pd m64
+            &[0xf3, 0x0f, 0xe6],       // cvtdq2pd m64
+            &[0xf3, 0x0f, 0x52],       // rsqrtss m32
+            &[0xf2, 0x0f, 0x12],       // movddup m64
+            &[0x66, 0x0f, 0x38, 0x30], // pmovzxbw m64
+            &[0x66, 0x0f, 0x38, 0x22], // pmovsxbq m16
+            &[0x66, 0x0f, 0x38, 0x35], // pmovzxdq m64
+        ];
+        for bytes in tolerant {
+            let pc = v2pc();
+            write128(
+                &pc,
+                DATA + 1,
+                [0x3ff0_0000_3f80_0000, 0x3ff0_0000_3f80_0000],
+            );
+            run(&pc, &mem(bytes, 1, DATA + 1));
+        }
+        let tolerant_imm: &[&[u8]] = &[
+            &[0x66, 0x0f, 0xc4],       // pinsrw m16
+            &[0x66, 0x0f, 0x3a, 0x0b], // roundsd m64
+            &[0x66, 0x0f, 0x3a, 0x21], // insertps m32
+            &[0x66, 0x0f, 0x3a, 0x63], // pcmpistri
+            &[0x66, 0x0f, 0x3a, 0x62], // pcmpistrm
+            &[0x66, 0x0f, 0x3a, 0x61], // pcmpestri
+            &[0x66, 0x0f, 0x3a, 0x60], // pcmpestrm
+        ];
+        for bytes in tolerant_imm {
+            let mut code = mem(bytes, 1, DATA + 1);
+            code.push(0);
+            run(&v2pc(), &code);
+        }
+    }
+
+    #[test]
+    fn a_misaligned_store_writes_nothing() {
+        let pc = v2pc();
+        set_xmm(&pc, &[(1, [3, 4])]);
+        write128(&pc, DATA + 8, [5, 6]);
+        faults(&pc, 13, &mem(&[0x0f, 0x29], 1, DATA + 8)); // movaps [m], xmm1
+        let read = |a: u64| {
+            (0..8).fold(0u64, |v, i| {
+                v | (u64::from(pc.ram.read_u8(a + i).unwrap()) << (8 * i))
+            })
+        };
+        assert_eq!([read(DATA + 8), read(DATA + 16)], [5, 6]);
+    }
+
+    /// The alignment fault outranks what the access itself would raise.
+    ///
+    /// Observed on an AMD Zen 5 part: a misaligned `ANDPS` operand on a page
+    /// that is not mapped is `#GP(0)` where the aligned one is `#PF`, and a
+    /// misaligned one at a non-canonical address through `RBP` is `#GP(0)`
+    /// where the aligned one is `#SS(0)`. `faults64` installs one gate, so
+    /// any other vector here would not reach the handler.
+    #[test]
+    fn the_alignment_fault_comes_before_a_page_fault_and_a_stack_fault() {
+        use super::long_mode::{la, run64_on};
+        let attempt = |vector: u64, address: u64, modrm: &[u8]| {
+            let pc = Pc::with_features(Variant::X86_64, all());
+            pc.idt64(vector, 0x18, la::HANDLER);
+            pc.write(la::HANDLER, &[0xf4]);
+            // movabs rax, address ; mov rbp, rax ; andps xmm0, [..] ; hlt
+            let mut code = alloc::vec![0x48, 0xb8];
+            code.extend_from_slice(&address.to_le_bytes());
+            code.extend_from_slice(&[0x48, 0x89, 0xc5, 0x0f, 0x54]);
+            code.extend_from_slice(modrm);
+            code.push(0xf4);
+            let pc = run64_on(pc, cr4::OSFXSR, &code);
+            assert_eq!(
+                pc.regs().rip,
+                la::HANDLER + 1,
+                "vector {vector} at {address:#x}"
+            );
+        };
+        const VIA_RAX: &[u8] = &[0x00];
+        const VIA_RBP: &[u8] = &[0x45, 0x00];
+        // A page nothing maps.
+        attempt(14, 0x0000_7000_0000_0000, VIA_RAX);
+        attempt(13, 0x0000_7000_0000_0001, VIA_RAX);
+        // A non-canonical address through the stack segment.
+        attempt(12, 0x8000_0000_0000_0000, VIA_RBP);
+        attempt(13, 0x8000_0000_0000_0001, VIA_RBP);
+    }
+
     #[test]
     fn sse41_is_undefined_without_it() {
         let without = Features {

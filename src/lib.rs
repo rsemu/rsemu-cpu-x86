@@ -210,11 +210,12 @@
 //!   and the VEX-encoded general-register instructions, BMI1 and BMI2
 //!   ([`Features::bmi1`], [`Features::bmi2`], with `TZCNT`) — the whole
 //!   x86-64-v3 level ([`Features::X86_64_V3`], `level = "v3"`).
-//! - **The legacy-SSE alignment rule is partial.** A 128-bit memory operand
-//!   must be sixteen-byte aligned; the instructions that exist to assert it
-//!   (`MOVAPS`, `MOVDQA`, the non-temporal moves, `MOVNTDQA`, `CMPXCHG16B`)
-//!   and a few conversions check, most of the arithmetic does not, and the
-//!   SSE3-through-SSE4.2 instructions follow the arithmetic.
+//! - **No misaligned-SSE mode.** A sixteen-byte memory operand of a legacy
+//!   SSE encoding must be sixteen-byte aligned and is `#GP(0)` otherwise,
+//!   ahead of any fault the access would raise; the unaligned moves,
+//!   `LDDQU` and the SSE4.2 string compares are excused, as are narrower
+//!   operands and every VEX encoding but the aligned moves. AMD's
+//!   `MXCSR.MM`, which lifts the requirement, is a reserved `MXCSR` bit here.
 //! - **No `XSAVES`/`XRSTORS`**, and so no `IA32_XSS`: they exist for
 //!   supervisor state components, and there are none to save. `CPUID` leaf
 //!   `0Dh` says so.

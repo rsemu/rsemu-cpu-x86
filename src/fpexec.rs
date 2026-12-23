@@ -318,6 +318,13 @@ impl Exec<'_> {
     /// misaligned address rather than to do the access slowly, and software
     /// leans on it: the unaligned form exists precisely so that the aligned
     /// one can be a checked assertion (*Intel SDM* volume 2, `MOVAPS`).
+    ///
+    /// Called before the operand is touched, so the fault comes ahead of
+    /// anything the access itself could raise. That is the order a processor
+    /// takes them in: a misaligned operand on an unmapped page is `#GP(0)`
+    /// and not `#PF`, and one at a non-canonical address through the stack
+    /// segment is `#GP(0)` and not `#SS(0)` (observed on an AMD Zen 5 part;
+    /// the manuals list the conditions without ranking them).
     fn require_aligned(&self, off: u64) -> Ex<()> {
         if off.is_multiple_of(16) {
             Ok(())
@@ -1625,15 +1632,33 @@ impl Exec<'_> {
     /// A narrower memory operand is zero-extended, which is right for every
     /// instruction that reads one: the lanes above the operand are either
     /// unused or explicitly zeroed.
-    pub(super) fn sse_read_rm(&mut self, f: &Fields, arg: Arg, aligned: bool) -> Ex<[u64; 2]> {
+    ///
+    /// # Alignment
+    ///
+    /// A **sixteen-byte** memory operand of a legacy (non-VEX) encoding must
+    /// be sixteen-byte aligned, and `#GP(0)` is raised when it is not —
+    /// before the access, and so before anything the access could raise
+    /// ([`Exec::require_aligned`]). This is the rule of the exception classes
+    /// the instructions here fall in (*Intel SDM* volume 2 §2.4, "AVX and
+    /// SSE Instruction Exception Specification": types 1, 2 and 4 list
+    /// "Legacy SSE: Memory operand is not 16-byte aligned"; *AMD APM* volume
+    /// 4 says the same on each instruction's page), and it is why the test
+    /// is on the operand's width and not on a list of mnemonics: a narrower
+    /// operand — a scalar's `m32`/`m64`, `MOVLPS`, the `m64` of `CVTPS2PD`,
+    /// `MOVDDUP` or a widening move — is type 3 or 5, which have no such
+    /// line. [`unaligned_m128`] names the instructions that take sixteen
+    /// bytes and are excused. A VEX encoding is never checked here: the
+    /// aligned VEX moves check for themselves (`avx`).
+    ///
+    /// AMD's misaligned-SSE mode (`MXCSR.MM`, *AMD APM* volume 1 §4.3.2)
+    /// would lift the requirement; this core has no such `MXCSR` bit —
+    /// `LDMXCSR` refuses it as reserved — so the rule is unconditional.
+    pub(super) fn sse_read_rm(&mut self, f: &Fields, arg: Arg) -> Ex<[u64; 2]> {
         let register = f.modrm.is_some_and(super::isa::ModRm::is_register);
         if register || matches!(arg, Arg::Ux) {
             return Ok(self.state.sse.get(f.rm_num()));
         }
         let (sr, off) = self.ea();
-        if aligned {
-            self.require_aligned(off)?;
-        }
         match arg {
             // `Wx4` and `Wx8` are four and two bytes at 128 bits, like `Wh`.
             Arg::Ww | Arg::Wx8 => Ok([self.read_mem(sr, off, 2)?, 0]),
@@ -1641,12 +1666,20 @@ impl Exec<'_> {
             // `Wh` and `Wqx` are a quadword at the only length a legacy
             // encoding has.
             Arg::Wq | Arg::Mq | Arg::Wh | Arg::Wqx => Ok([self.read_mem(sr, off, 8)?, 0]),
-            _ => self.read_xmm_mem(sr, off),
+            _ => {
+                if !f.is_vex() && !unaligned_m128(f.insn.op) {
+                    self.require_aligned(off)?;
+                }
+                self.read_xmm_mem(sr, off)
+            }
         }
     }
 
     /// Write the r/m operand of an SSE instruction.
-    fn sse_write_rm(&mut self, f: &Fields, arg: Arg, aligned: bool, value: [u64; 2]) -> Ex<()> {
+    ///
+    /// A sixteen-byte store is held to the alignment rule
+    /// [`Exec::sse_read_rm`] gives for a load.
+    fn sse_write_rm(&mut self, f: &Fields, arg: Arg, value: [u64; 2]) -> Ex<()> {
         let register = f.modrm.is_some_and(super::isa::ModRm::is_register);
         if register {
             let index = f.rm_num();
@@ -1666,13 +1699,15 @@ impl Exec<'_> {
             return Ok(());
         }
         let (sr, off) = self.ea();
-        if aligned {
-            self.require_aligned(off)?;
-        }
         match arg {
             Arg::Wd => self.write_mem(sr, off, 4, value[0] & 0xffff_ffff),
             Arg::Wq | Arg::Mq => self.write_mem(sr, off, 8, value[0]),
-            _ => self.write_xmm_mem(sr, off, value),
+            _ => {
+                if !f.is_vex() && !unaligned_m128(f.insn.op) {
+                    self.require_aligned(off)?;
+                }
+                self.write_xmm_mem(sr, off, value)
+            }
         }
     }
 
@@ -1686,13 +1721,12 @@ impl Exec<'_> {
         match op {
             // -- Moves ---------------------------------------------------
             Op::MOVUPS | Op::MOVUPD | Op::MOVDQU | Op::MOVAPS | Op::MOVAPD | Op::MOVDQA => {
-                let aligned = matches!(op, Op::MOVAPS | Op::MOVAPD | Op::MOVDQA);
                 if f.insn.dst == Arg::Vx {
-                    let v = self.sse_read_rm(f, f.insn.src, aligned)?;
+                    let v = self.sse_read_rm(f, f.insn.src)?;
                     self.state.sse.set(reg, v);
                 } else {
                     let v = self.state.sse.get(reg);
-                    self.sse_write_rm(f, f.insn.dst, aligned, v)?;
+                    self.sse_write_rm(f, f.insn.dst, v)?;
                 }
                 Ok(())
             }
@@ -1703,12 +1737,12 @@ impl Exec<'_> {
                     return Err(Fault::bare(VEC_UD));
                 }
                 let v = self.state.sse.get(reg);
-                self.sse_write_rm(f, Arg::Wx, true, v)
+                self.sse_write_rm(f, Arg::Wx, v)
             }
             Op::MOVSS | Op::MOVSD => {
                 let wide = op == Op::MOVSD;
                 if f.insn.dst == Arg::Vx {
-                    let v = self.sse_read_rm(f, f.insn.src, false)?;
+                    let v = self.sse_read_rm(f, f.insn.src)?;
                     if from_memory {
                         // A load zeroes everything above the scalar; a
                         // register-to-register move does not. That asymmetry
@@ -1724,7 +1758,7 @@ impl Exec<'_> {
                     }
                 } else {
                     let v = self.state.sse.get(reg);
-                    self.sse_write_rm(f, f.insn.dst, false, v)?;
+                    self.sse_write_rm(f, f.insn.dst, v)?;
                 }
                 Ok(())
             }
@@ -1732,7 +1766,7 @@ impl Exec<'_> {
                 if f.insn.dst == Arg::Vx {
                     // `F3 0F 7E` always zeroes the upper quadword, register
                     // source included.
-                    let v = self.sse_read_rm(f, f.insn.src, false)?;
+                    let v = self.sse_read_rm(f, f.insn.src)?;
                     self.state.sse.set(reg, [v[0], 0]);
                 } else if from_memory {
                     let v = self.state.sse.low(reg);
@@ -1759,21 +1793,21 @@ impl Exec<'_> {
             }
             Op::MOVLPS | Op::MOVLPD => {
                 if f.insn.dst == Arg::Vx {
-                    let v = self.sse_read_rm(f, Arg::Mq, false)?;
+                    let v = self.sse_read_rm(f, Arg::Mq)?;
                     self.state.sse.set_low(reg, v[0]);
                 } else {
                     let v = self.state.sse.low(reg);
-                    self.sse_write_rm(f, Arg::Mq, false, [v, 0])?;
+                    self.sse_write_rm(f, Arg::Mq, [v, 0])?;
                 }
                 Ok(())
             }
             Op::MOVHPS | Op::MOVHPD => {
                 if f.insn.dst == Arg::Vx {
-                    let v = self.sse_read_rm(f, Arg::Mq, false)?;
+                    let v = self.sse_read_rm(f, Arg::Mq)?;
                     self.state.sse.set_high(reg, v[0]);
                 } else {
                     let v = self.state.sse.high(reg);
-                    self.sse_write_rm(f, Arg::Mq, false, [v, 0])?;
+                    self.sse_write_rm(f, Arg::Mq, [v, 0])?;
                 }
                 Ok(())
             }
@@ -1848,7 +1882,7 @@ impl Exec<'_> {
             Op::CVTSS2SI | Op::CVTTSS2SI | Op::CVTSD2SI | Op::CVTTSD2SI => {
                 let single = matches!(op, Op::CVTSS2SI | Op::CVTTSS2SI);
                 let truncating = matches!(op, Op::CVTTSS2SI | Op::CVTTSD2SI);
-                let src = self.sse_read_rm(f, f.insn.src, false)?;
+                let src = self.sse_read_rm(f, f.insn.src)?;
                 let env = if truncating {
                     env.round(Round::TowardZero)
                 } else {
@@ -1865,7 +1899,7 @@ impl Exec<'_> {
                 self.write_arg(f, Arg::Gy, if wide { 8 } else { 4 }, value as u64)
             }
             Op::CVTSS2SD => {
-                let src = self.sse_read_rm(f, f.insn.src, false)?;
+                let src = self.sse_read_rm(f, f.insn.src)?;
                 let (value, fl) = binary::convert::<B32, B64>(src[0] & 0xffff_ffff, env);
                 self.sse_raise(fl)?;
                 let mut out = self.xmm_src1(f);
@@ -1874,7 +1908,7 @@ impl Exec<'_> {
                 Ok(())
             }
             Op::CVTSD2SS => {
-                let src = self.sse_read_rm(f, f.insn.src, false)?;
+                let src = self.sse_read_rm(f, f.insn.src)?;
                 let (value, fl) = binary::convert::<B64, B32>(src[0], env);
                 self.sse_raise(fl)?;
                 let mut out = self.xmm_src1(f);
@@ -1885,14 +1919,14 @@ impl Exec<'_> {
             Op::CVTPS2PD | Op::CVTDQ2PD => {
                 // Two lanes in, the low quadword's; a memory source is that
                 // quadword alone and so has no alignment requirement.
-                let src = self.sse_read_rm(f, f.insn.src, false)?;
+                let src = self.sse_read_rm(f, f.insn.src)?;
                 let (out, flags) = widen_to_doubles(op, src, 2, env);
                 self.sse_raise(flags)?;
                 self.state.sse.set(reg, [out[0], out[1]]);
                 Ok(())
             }
             Op::CVTPD2PS => {
-                let src = self.sse_read_rm(f, f.insn.src, false)?;
+                let src = self.sse_read_rm(f, f.insn.src)?;
                 let (out, flags) = narrow_doubles(op, [src[0], src[1], 0, 0], 2, env);
                 self.sse_raise(flags)?;
                 self.state.sse.set(reg, out);
@@ -1912,14 +1946,14 @@ impl Exec<'_> {
             // and so has no alignment requirement (volume 2, each page's
             // exception table).
             Op::CVTDQ2PS | Op::CVTPS2DQ | Op::CVTTPS2DQ => {
-                let src = self.sse_read_rm(f, f.insn.src, true)?;
+                let src = self.sse_read_rm(f, f.insn.src)?;
                 let (out, flags) = convert_dwords(op, src, env);
                 self.sse_raise(flags)?;
                 self.state.sse.set(reg, out);
                 Ok(())
             }
             Op::CVTPD2DQ | Op::CVTTPD2DQ => {
-                let src = self.sse_read_rm(f, f.insn.src, true)?;
+                let src = self.sse_read_rm(f, f.insn.src)?;
                 // Two results, in the low quadword; the high one is zeroed.
                 let (out, flags) = narrow_doubles(op, [src[0], src[1], 0, 0], 2, env);
                 self.sse_raise(flags)?;
@@ -1929,8 +1963,7 @@ impl Exec<'_> {
 
             // -- The reciprocal approximations ---------------------------
             Op::RCPPS | Op::RCPSS | Op::RSQRTPS | Op::RSQRTSS => {
-                let scalar = matches!(op, Op::RCPSS | Op::RSQRTSS);
-                let src = self.sse_read_rm(f, f.insn.src, !scalar)?;
+                let src = self.sse_read_rm(f, f.insn.src)?;
                 let out = approximate(op, self.state.sse.get(reg), src);
                 self.state.sse.set(reg, out);
                 Ok(())
@@ -1965,7 +1998,7 @@ impl Exec<'_> {
                     return Err(Fault::bare(VEC_UD));
                 }
                 let v = self.state.sse.get(reg);
-                return self.sse_write_rm(f, Arg::Wx, true, v);
+                return self.sse_write_rm(f, Arg::Wx, v);
             }
             // A byte-masked store to an implicit address
             // ([`Exec::masked_byte_store`]). Register form only, and no
@@ -2032,7 +2065,7 @@ impl Exec<'_> {
                 .set(index, shift_lanes(op, value, u64::from(f.imm as u8)));
             return Ok(());
         }
-        let src = self.sse_read_rm(f, f.insn.src, false)?;
+        let src = self.sse_read_rm(f, f.insn.src)?;
         let dst = self.state.sse.get(reg);
         let out = if is_shift(op) {
             shift_lanes(op, dst, src[0])
@@ -2118,7 +2151,7 @@ impl Exec<'_> {
     /// lane width in the mnemonic says.
     fn sse_bitwise(&mut self, f: &Fields, op: Op) -> Ex<()> {
         let reg = f.reg_num();
-        let src = self.sse_read_rm(f, f.insn.src, false)?;
+        let src = self.sse_read_rm(f, f.insn.src)?;
         let dst = self.state.sse.get(reg);
         self.state.sse.set(reg, bitwise(op, dst, src));
         Ok(())
@@ -2127,7 +2160,7 @@ impl Exec<'_> {
     /// `UNPCK*` and `SHUFP*`: lane selection with no arithmetic.
     fn sse_shuffle(&mut self, f: &Fields, op: Op) -> Ex<()> {
         let reg = f.reg_num();
-        let src = self.sse_read_rm(f, f.insn.src, false)?;
+        let src = self.sse_read_rm(f, f.insn.src)?;
         let dst = self.state.sse.get(reg);
         self.state.sse.set(reg, shuffle(op, dst, src, f.imm as u8));
         Ok(())
@@ -2139,7 +2172,7 @@ impl Exec<'_> {
         let single = matches!(op, Op::UCOMISS | Op::COMISS);
         let signalling = matches!(op, Op::COMISS | Op::COMISD);
         let env = self.state.sse.env();
-        let src = self.sse_read_rm(f, f.insn.src, false)?;
+        let src = self.sse_read_rm(f, f.insn.src)?;
         let dst = self.state.sse.get(f.reg_num());
         let (a, b) = if single {
             (dst[0] & 0xffff_ffff, src[0] & 0xffff_ffff)
@@ -2167,7 +2200,7 @@ impl Exec<'_> {
     fn sse_mask_compare(&mut self, f: &Fields, op: Op) -> Ex<()> {
         let env = self.state.sse.env();
         let reg = f.reg_num();
-        let src = self.sse_read_rm(f, f.insn.src, false)?;
+        let src = self.sse_read_rm(f, f.insn.src)?;
         let dst = self.state.sse.get(reg);
         let (out, flags) = compare(op, dst, src, (f.imm as u8) & 7, env);
         self.sse_raise(flags)?;
@@ -2179,7 +2212,7 @@ impl Exec<'_> {
     fn sse_arith(&mut self, f: &Fields, op: Op) -> Ex<()> {
         let env = self.state.sse.env();
         let reg = f.reg_num();
-        let src = self.sse_read_rm(f, f.insn.src, false)?;
+        let src = self.sse_read_rm(f, f.insn.src)?;
         let dst = self.state.sse.get(reg);
         let (out, flags) = arith(op, dst, src, env);
         self.sse_raise(flags)?;
@@ -2518,6 +2551,30 @@ pub(super) fn bitwise(op: Op, a: [u64; 2], b: [u64; 2]) -> [u64; 2] {
         _ => |a: u64, b: u64| a ^ b,
     };
     [f(a[0], b[0]), f(a[1], b[1])]
+}
+
+/// The legacy instructions whose sixteen-byte memory operand may sit at any
+/// address ([`Exec::sse_read_rm`] has the rule they are excused from).
+///
+/// The three unaligned moves and `LDDQU` exist to be that (*Intel SDM*
+/// volume 2, `MOVUPS`: "the memory operand need not be aligned"). The four
+/// SSE4.2 string compares are exception type 4 like the rest of the packed
+/// integer set, with that table's own footnote taking them back out:
+/// "`PCMPESTRI`, `PCMPESTRM`, `PCMPISTRI`, and `PCMPISTRM` instructions do
+/// not cause `#GP` if the memory operand is not aligned to 16-Byte boundary"
+/// (§2.4.4, table 2-21) — a string is where it is.
+const fn unaligned_m128(op: Op) -> bool {
+    matches!(
+        op,
+        Op::MOVUPS
+            | Op::MOVUPD
+            | Op::MOVDQU
+            | Op::LDDQU
+            | Op::PCMPESTRI
+            | Op::PCMPESTRM
+            | Op::PCMPISTRI
+            | Op::PCMPISTRM
+    )
 }
 
 /// Whether `op` is one of the bitwise operations [`bitwise`] answers.
@@ -3039,12 +3096,12 @@ fn fma_element<F: rsemu_float::Format>(
 /// every `SS` operation does. No `MXCSR` flag and no `#XM`: these raise no
 /// SIMD floating-point exception at all, a signalling NaN included.
 pub(super) fn approximate(op: Op, dst: [u64; 2], src: [u64; 2]) -> [u64; 2] {
-    let scalar = matches!(op, Op::RCPSS | Op::RSQRTSS);
     let kernel = if matches!(op, Op::RCPPS | Op::RCPSS) {
         approx_reciprocal
     } else {
         approx_reciprocal_sqrt
     };
+    let scalar = matches!(op, Op::RCPSS | Op::RSQRTSS);
     let mut out = dst;
     for i in 0..if scalar { 1 } else { 4 } {
         let shift = 32 * (i % 2);

@@ -163,7 +163,7 @@ impl Exec<'_> {
         let register_form = f.modrm.is_some_and(ModRm::is_register);
         match op {
             Op::ADDSUBPS | Op::HADDPS | Op::HSUBPS | Op::ADDSUBPD | Op::HADDPD | Op::HSUBPD => {
-                let src = self.sse_read_rm(f, f.insn.src, false)?;
+                let src = self.sse_read_rm(f, f.insn.src)?;
                 let dst = self.state.sse.get(reg);
                 let (out, flags) = horizontal(op, dst, src, self.state.sse.env());
                 // An unmasked exception in any lane leaves the whole
@@ -175,7 +175,7 @@ impl Exec<'_> {
             Op::MOVDDUP | Op::MOVSLDUP | Op::MOVSHDUP => {
                 // A register source contributes its low double; a memory
                 // source of `MOVDDUP` is that double alone.
-                let src = self.sse_read_rm(f, f.insn.src, false)?;
+                let src = self.sse_read_rm(f, f.insn.src)?;
                 self.state.sse.set(reg, duplicate(op, src));
                 Ok(())
             }
@@ -185,12 +185,12 @@ impl Exec<'_> {
                 if register_form {
                     return Err(Fault::bare(VEC_UD));
                 }
-                let src = self.sse_read_rm(f, Arg::Wx, false)?;
+                let src = self.sse_read_rm(f, Arg::Wx)?;
                 self.state.sse.set(reg, src);
                 Ok(())
             }
             _ if op.extension() == Some(Extension::Ssse3) => {
-                let src = self.sse_read_rm(f, f.insn.src, false)?;
+                let src = self.sse_read_rm(f, f.insn.src)?;
                 let dst = self.state.sse.get(reg);
                 self.state
                     .sse
@@ -199,7 +199,7 @@ impl Exec<'_> {
             }
             _ if f.insn.extension() == Some(Extension::Sse41) => self.sse41(f),
             Op::PCMPGTQ => {
-                let src = self.sse_read_rm(f, Arg::Wx, false)?;
+                let src = self.sse_read_rm(f, Arg::Wx)?;
                 let dst = self.state.sse.get(reg);
                 self.state.sse.set(reg, pcmpgtq(dst, src));
                 Ok(())
@@ -273,7 +273,7 @@ impl Exec<'_> {
             // included, if its bit says so (*Intel SDM* volume 2,
             // `INSERTPS`).
             Op::INSERTPS => {
-                let src = self.sse_read_rm(f, Arg::Wd, false)?;
+                let src = self.sse_read_rm(f, Arg::Wd)?;
                 let value = if register_form {
                     dwords(src)[usize::from(imm >> 6)]
                 } else {
@@ -299,7 +299,7 @@ impl Exec<'_> {
                 if register_form {
                     return Err(Fault::bare(VEC_UD));
                 }
-                let v = self.sse_read_rm(f, Arg::Wx, true)?;
+                let v = self.sse_read_rm(f, Arg::Wx)?;
                 self.state.sse.set(reg, v);
                 Ok(())
             }
@@ -309,7 +309,7 @@ impl Exec<'_> {
             // and the other four arithmetic flags cleared (*Intel SDM*
             // volume 2, `PTEST`).
             Op::PTEST => {
-                let src = self.sse_read_rm(f, Arg::Wx, false)?;
+                let src = self.sse_read_rm(f, Arg::Wx)?;
                 let dst = self.state.sse.get(reg);
                 self.set_test_flags(&dst, &src, u64::MAX);
                 Ok(())
@@ -317,7 +317,7 @@ impl Exec<'_> {
 
             // -- Floating point --------------------------------------------
             Op::ROUNDPS | Op::ROUNDPD | Op::ROUNDSS | Op::ROUNDSD => {
-                let src = self.sse_read_rm(f, f.insn.src, false)?;
+                let src = self.sse_read_rm(f, f.insn.src)?;
                 let dst = self.state.sse.get(reg);
                 let (out, flags) = round(op, dst, src, imm, self.state.sse.env());
                 self.sse_raise(flags)?;
@@ -325,7 +325,7 @@ impl Exec<'_> {
                 Ok(())
             }
             Op::DPPS | Op::DPPD => {
-                let src = self.sse_read_rm(f, Arg::Wx, false)?;
+                let src = self.sse_read_rm(f, Arg::Wx)?;
                 let dst = self.state.sse.get(reg);
                 let (out, flags) = dot(op, dst, src, imm, self.state.sse.env());
                 self.sse_raise(flags)?;
@@ -335,7 +335,7 @@ impl Exec<'_> {
 
             // -- Everything else is exact lane arithmetic -----------------
             _ => {
-                let src = self.sse_read_rm(f, f.insn.src, false)?;
+                let src = self.sse_read_rm(f, f.insn.src)?;
                 let dst = self.state.sse.get(reg);
                 let mask = self.state.sse.get(0);
                 self.state.sse.set(reg, sse41(op, dst, src, mask, imm));
@@ -408,7 +408,7 @@ impl Exec<'_> {
     fn pcmpstr(&mut self, f: &Fields) -> Ex<()> {
         let op = f.insn.op;
         let imm = f.imm as u8;
-        let src = self.sse_read_rm(f, Arg::Wx, false)?;
+        let src = self.sse_read_rm(f, Arg::Wx)?;
         let dst = self.state.sse.get(f.reg_num());
         let words = imm & 1 != 0;
         let n = if words { 8 } else { 16 };

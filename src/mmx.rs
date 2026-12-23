@@ -312,7 +312,7 @@ impl Exec<'_> {
             }
             Op::CVTPS2PI | Op::CVTTPS2PI => {
                 // Two singles: a quadword from memory, unaligned allowed.
-                let src = self.sse_read_rm(f, Arg::Wq, false)?[0];
+                let src = self.sse_read_rm(f, Arg::Wq)?[0];
                 let env = self.state.sse.env();
                 let env = if op == Op::CVTTPS2PI {
                     env.round(Round::TowardZero)
@@ -328,7 +328,7 @@ impl Exec<'_> {
             }
             Op::CVTPD2PI | Op::CVTTPD2PI => {
                 // Two doubles: sixteen bytes, which must be aligned.
-                let src = self.sse_read_rm(f, Arg::Wx, true)?;
+                let src = self.sse_read_rm(f, Arg::Wx)?;
                 let env = self.state.sse.env();
                 let env = if op == Op::CVTTPD2PI {
                     env.round(Round::TowardZero)
