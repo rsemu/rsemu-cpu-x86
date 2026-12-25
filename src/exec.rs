@@ -4449,15 +4449,24 @@ impl<'a> Exec<'a> {
                     self.write_arg(f, insn.dst, size, src)?;
                 } else {
                     self.state.regs.write(0, size, false, dst);
-                    // A failed `CMPXCHG` still writes the destination back, so
-                    // a locked read-modify-write on the bus looks the same
-                    // either way. An access observer is not shown it: a
-                    // compare-and-exchange that does not match reports its
-                    // load and no store (`core::exec::observe`).
-                    self.observe_mute(true);
-                    let written = self.write_arg(f, insn.dst, size, dst);
-                    self.observe_mute(false);
-                    written?;
+                    // A failed `CMPXCHG` still writes a destination in
+                    // memory back, so a locked read-modify-write on the bus
+                    // looks the same either way. An access observer is not
+                    // shown it: a compare-and-exchange that does not match
+                    // reports its load and no store (`core::exec::observe`).
+                    //
+                    // A destination *register* is not written: a 32-bit one
+                    // keeps its upper half, where a write would have
+                    // zero-extended it. Observed on an AMD Zen 5 part
+                    // (`0F B1 C2` with `RDX` = fb43ebbe5eee45f8 leaves it
+                    // whole); the manuals' pseudocode has "DEST := TEMP" on
+                    // this path and does not say which.
+                    if !f.rm_is_register() {
+                        self.observe_mute(true);
+                        let written = self.write_arg(f, insn.dst, size, dst);
+                        self.observe_mute(false);
+                        written?;
+                    }
                 }
             }
             Op::BSWAP => {

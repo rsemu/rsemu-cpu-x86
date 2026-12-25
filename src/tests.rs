@@ -5679,6 +5679,30 @@ mod long_mode {
             faults64(features, 6, code);
         }
     }
+
+    /// A 32-bit `CMPXCHG` that does not match loads `EAX` and leaves a
+    /// destination register whole, upper half included: observed on an AMD
+    /// Zen 5 part (rsemu/rsemu#335, group 2).
+    #[test]
+    fn a_failed_cmpxchg_leaves_a_destination_register_whole() {
+        let mut code = movabs(2, 0xfb43_ebbe_5eee_45f8);
+        code.extend_from_slice(&movabs(0, 0xffff_ffff_0000_0001));
+        code.extend_from_slice(&[0x0f, 0xb1, 0xc2, 0xf4]); // cmpxchg edx, eax
+        let r = run64(&code).regs();
+        assert_eq!(r.rdx, 0xfb43_ebbe_5eee_45f8);
+        assert_eq!(r.rax, 0x5eee_45f8, "the accumulator is loaded, as 32 bits");
+        assert_eq!(r.eflags & flags::ZF, 0);
+
+        // One that matches writes the register, and that write is 32 bits.
+        let mut code = movabs(2, 0xfb43_ebbe_0000_0001);
+        code.extend_from_slice(&movabs(1, 0x1111_1111_2222_2222));
+        code.extend_from_slice(&movabs(0, 0xffff_ffff_0000_0001));
+        code.extend_from_slice(&[0x0f, 0xb1, 0xca, 0xf4]); // cmpxchg edx, ecx
+        let r = run64(&code).regs();
+        assert_eq!(r.rdx, 0x2222_2222);
+        assert_eq!(r.rax, 0xffff_ffff_0000_0001, "and the accumulator is not");
+        assert_ne!(r.eflags & flags::ZF, 0);
+    }
     }
 
     /// Run `code` in 64-bit mode on a part with `features` and require that
