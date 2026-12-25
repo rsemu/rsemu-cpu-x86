@@ -5776,6 +5776,41 @@ mod long_mode {
             faults64(features, 12, &code);
         }
     }
+
+    /// Which fault a non-canonical address takes is the default segment's
+    /// to say: `#SS` through `RSP` or `RBP` and `#GP` through anything else,
+    /// `R12` and `R13` — the same three bits behind `REX.B` — included, and
+    /// whatever `CS`, `DS`, `ES` or `SS` override the instruction carries.
+    /// Observed on an AMD Zen 5 part.
+    #[test]
+    fn the_fault_of_a_non_canonical_address_follows_the_base_register() {
+        let features = Variant::X86_64.features();
+        const BAD: u64 = 0x8000_0000_0000_0000;
+        for (vector, reg, access) in [
+            (12, 5, &[0x8b, 0x45, 0x00][..]),    // mov eax, [rbp]
+            (13, 13, &[0x41, 0x8b, 0x45, 0x00]), // mov eax, [r13]
+            (13, 12, &[0x41, 0x8b, 0x04, 0x24]), // mov eax, [r12]
+            (13, 3, &[0x8b, 0x03]),              // mov eax, [rbx]
+            (13, 3, &[0x36, 0x8b, 0x03]),        // mov eax, ss:[rbx]
+            (12, 5, &[0x3e, 0x8b, 0x45, 0x00]),  // mov eax, ds:[rbp]
+            (12, 5, &[0x26, 0x8b, 0x45, 0x00]),  // mov eax, es:[rbp]
+            (13, 13, &[0x36, 0x41, 0x8b, 0x45, 0x00]),
+        ] {
+            let mut code = movabs(reg, BAD);
+            code.extend_from_slice(access);
+            faults64(features, vector, &code);
+        }
+    }
+
+    /// `mod = 00, r/m = 101` under a `67` prefix is `EIP`-relative, not
+    /// an absolute `disp32`: the sum, truncated to 32 bits (*Intel SDM*
+    /// volume 2 §2.2.1.6).
+    #[test]
+    fn an_address_size_prefix_keeps_rip_relative_addressing() {
+        let mut code = alloc::vec![0x67, 0x8b, 0x05, 0x01, 0, 0, 0]; // mov eax, [eip+1]
+        code.push(0xf4);
+        code.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert_eq!(run64(&code).regs().rax, 0x1234_5678);
     }
 
     /// Run `code` in 64-bit mode on a part with `features` and require that

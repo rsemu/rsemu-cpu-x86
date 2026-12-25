@@ -6654,6 +6654,13 @@ impl Fields {
     #[must_use]
     pub const fn segment(&self, default: u8) -> u8 {
         match self.seg_override {
+            // In 64-bit mode only `FS` and `GS` override anything. The
+            // other four are ignored, and that includes which fault a
+            // non-canonical address takes: `36 mov eax, [rbx]` is still
+            // `#GP` and `3E mov eax, [rbp]` still `#SS`, because the
+            // default segment is still the one in use. Observed on an AMD
+            // Zen 5 part.
+            Some(sr) if self.bits.is_64() && !matches!(sr, seg::FS | seg::GS) => default,
             Some(sr) => sr,
             None => default,
         }
@@ -6806,6 +6813,13 @@ where
                 // thread-local storage moved to them. Recording the override
                 // and letting the address path decide keeps the disassembler
                 // able to print what the byte said.
+                //
+                // Ignored means ignored: one of the four after an `FS` or
+                // `GS` override does not take that override's place
+                // (*AMD64 APM* volume 3 §1.2.4, "the CS, DS, ES, and SS
+                // segment-override prefixes are ignored" in 64-bit mode).
+                0x26 | 0x2e | 0x36 | 0x3e
+                    if bits.is_64() && matches!(f.seg_override, Some(seg::FS | seg::GS)) => {}
                 0x26 => f.seg_override = Some(seg::ES),
                 0x2e => f.seg_override = Some(seg::CS),
                 0x36 => f.seg_override = Some(seg::SS),
@@ -6978,6 +6992,17 @@ where
                 f.sib = Some(Sib::new(byte));
             }
             f.mem_seg = modrm.default_segment32(f.sib);
+            // The stack segment is the default for a base of `RSP` or `RBP`,
+            // and `REX.B` makes the same three bits `R12` or `R13`: an
+            // ordinary register, addressed through `DS`. In 64-bit mode the
+            // one thing that shows is which fault a non-canonical address
+            // takes — `#GP` through `R13`, `#SS` through `RBP` (*Intel SDM*
+            // volume 1 §3.7.5.1, "the default segment is SS for the
+            // effective addresses that use the RSP or RBP register as
+            // base").
+            if f.rex & 1 != 0 && f.mem_seg == seg::SS {
+                f.mem_seg = seg::DS;
+            }
             // The one addressing mode long mode replaced rather than extended:
             // `mod == 00`, `r/m == 101` was an absolute `disp32` and is now
             // `RIP + disp32`. The `REX.B` bit does *not* enter into it — this

@@ -4041,6 +4041,14 @@ impl<'a> Exec<'a> {
     /// negative displacement carry into the top half instead of wrapping.
     fn ea32(&self, f: &Fields, m: isa::ModRm) -> u32 {
         let regs = &self.state.regs;
+        // `mod == 00, r/m == 101` is relative to the instruction pointer in
+        // 64-bit mode under either address size: with a `67` prefix it is
+        // `EIP + disp32`, the sum truncated to 32 bits (*Intel SDM* volume
+        // 2 §2.2.1.6, "the address-size prefix ... truncates and
+        // zero-extends the computed effective address").
+        if f.rip_relative {
+            return (regs.rip as u32).wrapping_add(f.disp as u32);
+        }
         let mut value = 0u32;
         if m.rm == 4 {
             let sib = f.sib.unwrap_or(isa::Sib::new(0));
