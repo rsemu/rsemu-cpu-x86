@@ -5703,6 +5703,59 @@ mod long_mode {
         assert_eq!(r.rax, 0xffff_ffff_0000_0001, "and the accumulator is not");
         assert_ne!(r.eflags & flags::ZF, 0);
     }
+
+    /// A shift, rotate or double shift whose count masks to zero changes no
+    /// flag and still writes its destination, so a 32-bit register loses its
+    /// upper half: observed on an AMD Zen 5 part for every one of these
+    /// (rsemu/rsemu#335, group 3).
+    #[test]
+    fn a_zero_count_shift_of_a_doubleword_register_clears_its_upper_half() {
+        const VALUE: u64 = 0xffff_ffff_9aa7_dab9;
+        for (what, shift) in [
+            ("shl edx, 32", &[0xc1, 0xe2, 0x20][..]),
+            ("shr edx, 0", &[0xc1, 0xea, 0x00]),
+            ("sar edx, 64", &[0xc1, 0xfa, 0x40]),
+            ("rol edx, 32", &[0xc1, 0xc2, 0x20]),
+            ("ror edx, 0", &[0xc1, 0xca, 0x00]),
+            ("shl edx, cl", &[0xd3, 0xe2]),
+            ("sar edx, cl", &[0xd3, 0xfa]),
+            ("rol edx, cl", &[0xd3, 0xc2]),
+            ("rcl edx, cl", &[0xd3, 0xd2]),
+            ("rcr edx, cl", &[0xd3, 0xda]),
+            ("shld edx, ebx, 32", &[0x0f, 0xa4, 0xda, 0x20]),
+            ("shrd edx, ebx, 0", &[0x0f, 0xac, 0xda, 0x00]),
+            ("shld edx, ebx, cl", &[0x0f, 0xa5, 0xda]),
+            ("shrd edx, ebx, cl", &[0x0f, 0xad, 0xda]),
+        ] {
+            let mut code = movabs(2, VALUE);
+            // mov ecx, 0x20 ; xor eax, eax (ZF, PF) ; stc
+            code.extend_from_slice(&[0xb9, 0x20, 0, 0, 0, 0x31, 0xc0, 0xf9]);
+            code.extend_from_slice(shift);
+            code.push(0xf4);
+            let r = run64(&code).regs();
+            assert_eq!(r.rdx, VALUE & 0xffff_ffff, "{what}");
+            let arith = flags::CF | flags::PF | flags::AF | flags::ZF | flags::SF | flags::OF;
+            assert_eq!(
+                r.eflags & arith,
+                flags::CF | flags::PF | flags::ZF,
+                "{what} changes no flag"
+            );
+        }
+        // Sixteen and eight bits write what was there, and sixty-four bits
+        // all of it.
+        for shift in [
+            &[0x66, 0xc1, 0xe2, 0x20][..],
+            &[0xc0, 0xe2, 0x20],
+            &[0x48, 0xc1, 0xe2, 0x40],
+            &[0x48, 0xd3, 0xe2],
+        ] {
+            let mut code = movabs(2, VALUE);
+            code.extend_from_slice(&[0xb9, 0x40, 0, 0, 0]); // mov ecx, 0x40
+            code.extend_from_slice(shift);
+            code.push(0xf4);
+            assert_eq!(run64(&code).regs().rdx, VALUE, "{shift:02x?}");
+        }
+    }
     }
 
     /// Run `code` in 64-bit mode on a part with `features` and require that

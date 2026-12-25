@@ -1329,16 +1329,21 @@ fn dead_code_elimination_has_already_run_and_the_block_still_verifies() {
 }
 
 #[test]
-fn a_zero_count_shift_is_lifted_as_doing_nothing_at_all() {
-    // A 386 with a zero count does nothing: no flags, no write-back, and
-    // not even a read of the operand — so a memory form makes no bus cycle
-    // either.
-    let l = plain(&[0xc1, 0x20, 0x00]); // shl [eax], 0
-    assert_eq!(l.insns, 1);
-    assert_eq!(count(&l.block, Opcode::LD), 0, "{}", l.block);
-    assert_eq!(count(&l.block, Opcode::ST), 0, "{}", l.block);
-    // The fetch and the operation still cost what they cost.
-    assert_eq!(count(&l.block, Opcode::CHARGE), 1);
+fn a_shift_by_an_immediate_zero_is_out_of_the_subset() {
+    // A zero count changes no flag and still writes the destination back:
+    // a store to memory, and at a 32-bit operand in long mode a write that
+    // clears the register's upper half (rsemu/rsemu#335). The interpreter
+    // does both, and an encoding no compiler emits has no plan here.
+    assert_eq!(plain(&[0xc1, 0x20, 0x00]).insns, 0, "shl [eax], 0");
+    assert_eq!(plain(&[0xc1, 0xe0, 0x20]).insns, 0, "shl eax, 32");
+    assert_eq!(plain(&[0xc1, 0xe0, 0x01]).insns, 1, "shl eax, 1 is fine");
+}
+
+#[test]
+fn lea_of_a_register_is_out_of_the_subset() {
+    // `8D` with a mode field of three is `#UD`, which a block cannot raise.
+    assert_eq!(plain(&[0x8d, 0xc0]).insns, 0, "lea eax, eax");
+    assert_eq!(plain(&[0x8d, 0x00]).insns, 1, "lea eax, [eax] is fine");
 }
 
 #[test]
@@ -1354,9 +1359,7 @@ fn a_rotate_through_carry_by_more_than_one_is_out_of_the_subset() {
 
 #[test]
 fn a_shift_by_cl_reaching_memory_is_out_of_the_subset() {
-    // A count of zero writes nothing at all, memory included, and a
-    // conditional store is not expressible in a block whose branches all
-    // jump forward over an exit.
+    // The subset has only ever carried a shift by `CL` of a register.
     assert_eq!(plain(&[0xd3, 0x20]).insns, 0, "shl [eax], cl");
     assert_eq!(plain(&[0xd3, 0xe0]).insns, 1, "shl eax, cl is fine");
 }

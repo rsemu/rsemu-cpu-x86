@@ -5415,15 +5415,17 @@ impl<'a> Exec<'a> {
         } else {
             (raw & 0x1f) as u8
         };
-        if count == 0 && !self.legacy() {
-            // A 386 with a zero count does nothing at all — no flags, and no
-            // write-back either, which matters for a memory-mapped operand.
-            return Ok(());
-        }
-        // On an 8086 the write-back happens even when the count is zero and
-        // nothing changed: the 8088 still drives the operand back onto the
-        // bus, which a memory-mapped device would see. The flags, by contrast,
-        // really are left alone.
+        // The write-back happens even when the count is zero and nothing
+        // changed; the flags, by contrast, really are left alone ("If the
+        // count is 0, the flags are not affected", *Intel SDM* volume 2,
+        // `SAL/SAR/SHL/SHR`, which says nothing of the destination). An 8088
+        // still drives the operand back onto the bus, which a memory-mapped
+        // device would see. A later part writes it too: a destination on a
+        // read-only page faults, and a 32-bit destination register has its
+        // upper half cleared as by any other doubleword write — `40 C1 E2
+        // 20`, `shl edx, 32`, takes `RDX` from ffffffff9aa7dab9 to
+        // 9aa7dab9. Observed on an AMD Zen 5 part, for all seven operations
+        // and for an immediate count and one in `CL`.
         let a = self.read_arg(f, insn.dst, size)?;
         let r = self.shift_value(insn.op, a, count, size);
         self.write_arg(f, insn.dst, size, r)
@@ -5542,11 +5544,17 @@ impl<'a> Exec<'a> {
         } else {
             (raw & 0x1f) as u8
         };
+        let dst = self.read_arg(f, insn.dst, size)?;
         if count == 0 {
-            return Ok(());
+            // No flag changes, and the destination is written back as it
+            // was — which faults on a read-only page and clears the upper
+            // half of a 32-bit register (`0F AD CC` with a zero `CL` takes
+            // `RSP` from 6000090b0 to 90b0). "If the count operand is 0,
+            // flags are not affected" is all *Intel SDM* volume 2, `SHRD`,
+            // says of it; the write is as observed on an AMD Zen 5 part.
+            return self.write_arg(f, insn.dst, size, dst);
         }
         let bits = u32::from(size) * 8;
-        let dst = self.read_arg(f, insn.dst, size)?;
         let src = self.read_arg(f, insn.src, size)?;
         let mask = Self::mask(size);
         let n = u32::from(count);

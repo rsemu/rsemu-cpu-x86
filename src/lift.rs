@@ -3556,45 +3556,13 @@ impl<'a> Lifter<'a> {
             let chosen = self.b.emit(Opcode::MOVCOND, Type::I1, &[nz, new, old]);
             self.write_flag(i, chosen);
         }
-        // The write-back, and the selection is over the whole **slot** rather
-        // than over the operand. Nothing above has written the destination, so
-        // the slot as it stands here is the slot as the instruction found it.
-        //
-        // `Exec::shift` returns before it even reads the operand when a `CL`
-        // count masks to zero: nothing is written. Selecting the operand's own
-        // old value and writing *that* back says the same thing at eight and
-        // sixteen bits, where a write preserves what is above it — and says
-        // something else entirely at a 32-bit operand in long mode, where a
-        // doubleword write **zero-extends** and would clear the upper half of
-        // a register the instruction never touched. So the block writes
-        // unconditionally and then chooses between the slot as it now is and
-        // the slot as it was, which has no width to be wrong at.
-        //
-        // Found by the corpus the day it started generating in this world:
-        // `ror ecx, cl` with `CL` zero and `RCX` holding a linear address
-        // above 2^32.
-        let dst_slot = Self::shift_slot(f, size);
-        let slot_before = self.read_r(dst_slot);
-        if !self.write_arg(f, insn.dst, size, r) {
-            return false;
-        }
-        let slot_after = self.read_r(dst_slot);
-        let chosen = self
-            .b
-            .emit(Opcode::MOVCOND, Type::I64, &[nz, slot_after, slot_before]);
-        self.write_r(dst_slot, chosen);
-        true
-    }
-
-    /// The register slot a shift by `CL` writes.
-    ///
-    /// `classify` refuses a `CL` count with a memory destination, so the
-    /// destination is a register and this is total. It is not always
-    /// `Fields::rm_num`: without a `REX` prefix a byte-sized register number
-    /// four is `AH` rather than `SPL`, which lives in slot zero.
-    fn shift_slot(f: &Fields, size: u8) -> u8 {
-        let n = f.rm_num();
-        if size == 1 && !f.has_rex() { n & 3 } else { n }
+        // The write-back happens whatever the count, as `Exec::shift`'s
+        // does: a count of zero writes the operand back as it was, which at
+        // a 32-bit operand in long mode clears the upper half of the
+        // register like any other doubleword write. So the value is
+        // selected and the write is not.
+        let value = self.b.emit(Opcode::MOVCOND, Type::I64, &[nz, r, a]);
+        self.write_arg(f, insn.dst, size, value)
     }
 
     fn shl(&mut self, a: Temp, n: Amount, bits: u32, mask: u64) -> Temp {
@@ -4105,10 +4073,8 @@ fn classify(world: &World, f: &Fields, next_eip: u64) -> Option<Plan> {
             let count = match insn.src {
                 Arg::One => Count::Fixed(1),
                 Arg::Cl => {
-                    // A `CL` count of zero writes nothing at all, memory
-                    // included, and a conditional store is not expressible in a
-                    // block whose branches all go forward over an exit. Register
-                    // destinations only.
+                    // Register destinations only: the subset has never
+                    // carried a shift of memory by `CL`.
                     if !f.rm_is_register() {
                         return None;
                     }
@@ -4117,10 +4083,11 @@ fn classify(world: &World, f: &Fields, next_eip: u64) -> Option<Plan> {
                 _ => {
                     let n = (f.imm & u64::from(count_mask(size))) as u32;
                     if n == 0 {
-                        // A 386 with a zero count does nothing at all — no
-                        // flags, and no write-back either, so not even the
-                        // operand is read.
-                        return Some(Plan::Nop);
+                        // A zero count changes no flag and still writes the
+                        // destination back — a store, or a doubleword write
+                        // that clears a register's upper half. Too rare an
+                        // encoding to earn a plan: the interpreter's.
+                        return None;
                     }
                     Count::Fixed(n)
                 }
