@@ -10,6 +10,20 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.10](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.9...v0.4.10) - 2026-12-25
+
+### Fixed
+
+- *(cpu-x86)* bring the x87 unit's corner cases to what a processor does
+- *(cpu-x86)* take the fault of a non-canonical address from the base register alone
+- *(cpu-x86)* reach ENTER's faults in the order a processor does
+- *(cpu-x86)* write the destination back when a shift's count masks to zero
+- *(cpu-x86)* leave a destination register whole when CMPXCHG does not match
+- *(cpu-x86)* raise #UD for LEA with a register operand
+
+### Other
+
+- *(cpu-x86)* compare single instructions with the processor underneath
 ## [0.4.9](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.8...v0.4.9) - 2026-12-23
 
 ### Added
