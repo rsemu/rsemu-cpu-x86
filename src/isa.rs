@@ -1538,6 +1538,11 @@ const LOWERCASE: &[(&str, &str)] = &[
     ("VFMSUBADD231PD", "vfmsubadd231pd"),
     ("VCVTPH2PS", "vcvtph2ps"),
     ("VCVTPS2PH", "vcvtps2ph"),
+    ("FFREEP", "ffreep"),
+    ("FNDISI", "fndisi"),
+    ("FNENI", "fneni"),
+    ("FNSETPM", "fnsetpm"),
+    ("FSTPNCE", "fstpnce"),
 ];
 
 define_ops! {
@@ -2269,6 +2274,11 @@ define_ops! {
     // ---- F16C ------------------------------------------------------------
     VCVTPH2PS = "convert half-precision values to singles, exactly",
     VCVTPS2PH = "convert singles to half precision under the immediate's rounding",
+    FFREEP = "mark ST(i) empty and pop",
+    FNDISI = "disable the 8087's interrupt (no operation since)",
+    FNENI = "enable the 8087's interrupt (no operation since)",
+    FNSETPM = "put the 80287 in protected mode (no operation since)",
+    FSTPNCE = "store ST(0) and pop, checking neither register",
 }
 
 impl Op {
@@ -2468,6 +2478,7 @@ impl Op {
                 | Op::FDIVR
                 | Op::FDIVRP
                 | Op::FFREE
+                | Op::FFREEP
                 | Op::FIADD
                 | Op::FICOM
                 | Op::FICOMP
@@ -2494,9 +2505,12 @@ impl Op {
                 | Op::FMUL
                 | Op::FMULP
                 | Op::FNCLEX
+                | Op::FNDISI
+                | Op::FNENI
                 | Op::FNINIT
                 | Op::FNOP
                 | Op::FNSAVE
+                | Op::FNSETPM
                 | Op::FNSTCW
                 | Op::FNSTENV
                 | Op::FNSTSW
@@ -2512,6 +2526,7 @@ impl Op {
                 | Op::FSQRT
                 | Op::FST
                 | Op::FSTP
+                | Op::FSTPNCE
                 | Op::FSUB
                 | Op::FSUBP
                 | Op::FSUBR
@@ -2542,7 +2557,15 @@ impl Op {
     pub const fn x87_no_wait(self) -> bool {
         matches!(
             self,
-            Op::FNCLEX | Op::FNINIT | Op::FNSTCW | Op::FNSTSW | Op::FNSTENV | Op::FNSAVE
+            Op::FNCLEX
+                | Op::FNINIT
+                | Op::FNSTCW
+                | Op::FNSTSW
+                | Op::FNSTENV
+                | Op::FNSAVE
+                | Op::FNENI
+                | Op::FNDISI
+                | Op::FNSETPM
         )
     }
 
@@ -5830,6 +5853,7 @@ pub static X87_REG: [[Insn; 64]; 8] = [
         0x00 x 8 FLD     None Sti  Documented;
         0x08 x 8 FXCH    Sti  None Documented;
         0x10 x 1 FNOP    None None Documented;
+        0x18 x 8 FSTPNCE Sti  None Undocumented;
         0x20 x 1 FCHS    None None Documented;
         0x21 x 1 FABS    None None Documented;
         0x24 x 1 FTST    None None Documented;
@@ -5874,8 +5898,11 @@ pub static X87_REG: [[Insn; 64]; 8] = [
         0x08 x 8 FCMOVNE  St0  Sti  Documented;
         0x10 x 8 FCMOVNBE St0  Sti  Documented;
         0x18 x 8 FCMOVNU  St0  Sti  Documented;
+        0x20 x 1 FNENI    None None Undocumented;
+        0x21 x 1 FNDISI   None None Undocumented;
         0x22 x 1 FNCLEX   None None Documented;
         0x23 x 1 FNINIT   None None Documented;
+        0x24 x 1 FNSETPM  None None Undocumented;
         0x28 x 8 FUCOMI   St0  Sti  Documented;
         0x30 x 8 FCOMI    St0  Sti  Documented;
     },
@@ -5919,6 +5946,10 @@ pub static X87_REG: [[Insn; 64]; 8] = [
     // a general register, and the reason `SAHF` after it is the classic x87
     // branch idiom — and the popping flag-setting compares.
     x87map! { 64;
+        0x00 x 8 FFREEP  Sti None Undocumented;
+        0x08 x 8 FXCH    Sti None Alias;
+        0x10 x 8 FSTP    Sti None Alias;
+        0x18 x 8 FSTP    Sti None Alias;
         0x20 x 1 FNSTSW  Ew  None Documented;
         0x28 x 8 FUCOMIP St0 Sti  Documented;
         0x30 x 8 FCOMIP  St0 Sti  Documented;

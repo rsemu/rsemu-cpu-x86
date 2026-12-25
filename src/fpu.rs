@@ -296,8 +296,17 @@ impl X87 {
     }
 
     /// Re-initialise, as `FNINIT` and `FINIT` do.
+    ///
+    /// The control, status and tag words and the pointers go back to their
+    /// reset values; the eight data registers are left as they are (*Intel
+    /// SDM* volume 2, `FINIT`, "Operation", which assigns the words and the
+    /// pointers and nothing else). Every one is tagged empty, so what they
+    /// hold shows only to something that reads past the tags — an `FXSAVE`
+    /// image, or `FXAM`'s sign.
     pub const fn init(&mut self) {
+        let regs = self.regs;
         *self = X87::new();
+        self.regs = regs;
     }
 
     /// The top-of-stack pointer.

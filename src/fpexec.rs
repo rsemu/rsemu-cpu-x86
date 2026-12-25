@@ -74,7 +74,7 @@ use rsemu_float::{B32, B64, Category, Env, Flags, Round, binary};
 
 use super::exec::{Ex, Exec, Fault, VEC_GP, VEC_MF, VEC_NM, VEC_SS, VEC_UD, VEC_XM};
 use super::flags;
-use super::fpu::{X87, cw, mxcsr, sw};
+use super::fpu::{Tag, X87, cw, mxcsr, sw};
 use super::isa::{Arg, Fields, Op, seg};
 use super::prot::{cr0, cr4};
 
@@ -370,16 +370,31 @@ impl Exec<'_> {
                 x.last_ds = self.entry.segment(sr);
             }
         }
+        // `C1` is this instruction's own: clear unless it rounded a result
+        // up or overflowed the stack, which is how the manual words it for
+        // each instruction in turn ("set to 0 if stack underflow occurred",
+        // "set if result was rounded up; cleared otherwise"). A processor
+        // clears it for the instructions the manual leaves it undefined
+        // after as well — `FFREE`, `FNOP`, a store of an extended value, an
+        // instruction stopped by an unmasked exception — so it is cleared
+        // here once and set below where it is earned. Not for the control
+        // instructions, and not for the three kinds that part leaves it
+        // alone after: `FNOP`, the conditional moves, and the compares that
+        // write `EFLAGS` (a stack underflow in one of those still clears
+        // it). Observed on an AMD Zen 5 part.
+        if !op.x87_freezes_pointers() && !Self::x87_keeps_c1(op) {
+            self.state.x87.status &= !sw::C1;
+        }
         match op {
             Op::FLD => self.x87_load(f),
             Op::FILD => self.x87_load_int(f),
             Op::FLD1 => self.x87_push_checked(konst::ONE),
             Op::FLDZ => self.x87_push_checked(F80::ZERO),
-            Op::FLDL2T => self.x87_push_checked(konst::L2T),
-            Op::FLDL2E => self.x87_push_checked(konst::L2E),
-            Op::FLDPI => self.x87_push_checked(konst::PI),
-            Op::FLDLG2 => self.x87_push_checked(konst::LG2),
-            Op::FLDLN2 => self.x87_push_checked(konst::LN2),
+            Op::FLDL2T => self.x87_push_constant(konst::L2T, true),
+            Op::FLDL2E => self.x87_push_constant(konst::L2E, false),
+            Op::FLDPI => self.x87_push_constant(konst::PI, false),
+            Op::FLDLG2 => self.x87_push_constant(konst::LG2, false),
+            Op::FLDLN2 => self.x87_push_constant(konst::LN2, false),
             Op::FST | Op::FSTP => self.x87_store(f, op == Op::FSTP),
             Op::FIST | Op::FISTP => self.x87_store_int(f, op == Op::FISTP, false),
             Op::FISTTP => self.x87_store_int(f, true, true),
@@ -404,6 +419,15 @@ impl Exec<'_> {
                 self.state.x87.free(Self::sti(f));
                 Ok(())
             }
+            // `DF C0+i`: `FFREE ST(i)` and then a pop, with no check of
+            // either register. In no manual's instruction pages and in
+            // every processor since the 8087; compilers have emitted it to
+            // discard a result.
+            Op::FFREEP => {
+                self.state.x87.free(Self::sti(f));
+                self.state.x87.pop();
+                Ok(())
+            }
             Op::FINCSTP => {
                 self.state.x87.inc_top();
                 self.state.x87.status &= !sw::C1;
@@ -414,7 +438,22 @@ impl Exec<'_> {
                 self.state.x87.status &= !sw::C1;
                 Ok(())
             }
-            Op::FNOP => Ok(()),
+            // `FENI`, `FDISI` and `FSETPM` switched things an 8087 and an
+            // 80287 had and nothing later has; they are accepted and do
+            // nothing (*Intel SDM* volume 3 §23.18.5.1 and §23.18.5.2).
+            Op::FNOP | Op::FNENI | Op::FNDISI | Op::FNSETPM => Ok(()),
+            // `D9 D8+i`: the store-and-pop that checks nothing. AMD's opcode
+            // map names it `FSTPNCE`, "no check for empty".
+            Op::FSTPNCE => {
+                // An empty `ST(0)` is not stored, and is popped all the
+                // same (observed on an AMD Zen 5 part).
+                if self.state.x87.occupied(0) {
+                    let value = self.state.x87.raw(0);
+                    self.state.x87.set(Self::sti(f), value);
+                }
+                self.state.x87.pop();
+                Ok(())
+            }
             Op::FCHS | Op::FABS => self.x87_sign(op == Op::FABS),
             Op::FADD | Op::FSUB | Op::FSUBR | Op::FMUL | Op::FDIV | Op::FDIVR => {
                 self.x87_arith(f, op, false)
@@ -502,6 +541,29 @@ impl Exec<'_> {
         }
     }
 
+    /// The instructions that leave `C1` as they found it.
+    const fn x87_keeps_c1(op: Op) -> bool {
+        matches!(
+            op,
+            Op::FNOP
+                | Op::FNENI
+                | Op::FNDISI
+                | Op::FNSETPM
+                | Op::FCMOVB
+                | Op::FCMOVE
+                | Op::FCMOVBE
+                | Op::FCMOVU
+                | Op::FCMOVNB
+                | Op::FCMOVNE
+                | Op::FCMOVNBE
+                | Op::FCMOVNU
+                | Op::FCOMI
+                | Op::FCOMIP
+                | Op::FUCOMI
+                | Op::FUCOMIP
+        )
+    }
+
     /// The non-popping form of a popping arithmetic operation.
     const fn unpopped(op: Op) -> Op {
         match op {
@@ -569,6 +631,25 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// Push one of the five irrational constants, rounded as `RC` says.
+    ///
+    /// "The internal value of the constant is rounded according to the RC
+    /// field" (*Intel SDM* volume 2, `FLD1/FLDL2T/...`, and volume 1
+    /// §8.3.2 on the 66-bit internal values). `nearest` is the constant
+    /// rounded to nearest; `log2(10)` is the one of the five that rounds
+    /// *down* to get there, so it is one unit larger rounding up and the
+    /// other four are one unit smaller rounding down or toward zero. No
+    /// precision exception: observed on an AMD Zen 5 part.
+    fn x87_push_constant(&mut self, nearest: F80, rounded_down: bool) -> Ex<()> {
+        let rc = (self.state.x87.control >> 10) & 3;
+        let sig = match (rounded_down, rc) {
+            (true, 2) => nearest.sig + 1,
+            (false, 1 | 3) => nearest.sig - 1,
+            _ => nearest.sig,
+        };
+        self.x87_push_checked(F80::new(nearest.sign_exp, sig))
+    }
+
     /// Read `ST(i)`, or record a stack underflow and return `None`.
     ///
     /// The second element says whether the caller may still write a result:
@@ -584,6 +665,10 @@ impl Exec<'_> {
     /// `FLD`: push a value from memory or from another stack register.
     fn x87_load(&mut self, f: &Fields) -> Ex<()> {
         let (env, _) = self.x87_env();
+        // A full stack answers before the operand is looked at: a denormal
+        // or a signaling NaN in memory raises nothing when the push has
+        // nowhere to go.
+        let full = self.state.x87.occupied(7);
         let (value, flags) = match f.insn.src {
             Arg::Sti => {
                 let (v, may_write) = self.x87_st(Self::sti(f));
@@ -598,11 +683,17 @@ impl Exec<'_> {
             Arg::Mf32 => {
                 let (sr, off) = self.ea();
                 let bits = self.read_mem(sr, off, 4)?;
+                if full {
+                    return self.x87_push_checked(F80::ZERO);
+                }
                 f80::from_binary::<B32>(bits, env)
             }
             Arg::Mf64 => {
                 let (sr, off) = self.ea();
                 let bits = self.read_mem(sr, off, 8)?;
+                if full {
+                    return self.x87_push_checked(F80::ZERO);
+                }
                 f80::from_binary::<B64>(bits, env)
             }
             _ => {
@@ -615,7 +706,10 @@ impl Exec<'_> {
                 (v, Flags::NONE)
             }
         };
-        if self.state.x87.raise(flags) {
+        // An unmasked invalid operation stops the load. An unmasked denormal
+        // operand does not: the converted value is pushed and the exception
+        // is left pending behind it (observed on an AMD Zen 5 part).
+        if self.state.x87.raise(flags) && flags.contains(Flags::INVALID) {
             return Ok(());
         }
         self.x87_push_checked(value)
@@ -623,12 +717,10 @@ impl Exec<'_> {
 
     /// The masked response to reading an empty register on a push.
     fn x87_push_indefinite(&mut self) -> Ex<()> {
-        // The overflow check still applies: pushing an indefinite onto a full
-        // stack is a second fault, and the first one has already been
-        // recorded.
-        if self.state.x87.occupied(7) && self.state.x87.stack_fault(true) {
-            return Ok(());
-        }
+        // Onto a full stack too. That would be an overflow, but the
+        // underflow has already been recorded and is the one reported: `C1`
+        // stays clear (rsemu/rsemu#335, `D9 C4` with `ST(4)` empty and
+        // `ST(7)` not).
         self.state.x87.dec_top();
         self.state.x87.set(0, F80::INDEFINITE);
         Ok(())
@@ -664,48 +756,117 @@ impl Exec<'_> {
         // memory included — and carry on, which is what lets a program that
         // has lost track of the stack still produce a recognisable value
         // rather than leaving whatever was there.
+        if !matches!(f.insn.dst, Arg::Sti) {
+            self.x87_store_reachable(match f.insn.dst {
+                Arg::Mf32 => 4,
+                Arg::Mf64 => 8,
+                _ => 10,
+            })?;
+        }
         let value = match self.x87_st(0) {
             (Some(value), _) => value,
             (None, false) => return Ok(()),
             (None, true) => F80::INDEFINITE,
         };
-        let flags = match f.insn.dst {
-            Arg::Sti => {
-                self.state.x87.set(Self::sti(f), value);
-                Flags::NONE
-            }
+        match f.insn.dst {
+            Arg::Sti => self.state.x87.set(Self::sti(f), value),
             Arg::Mf32 => {
                 let (bits, fl) = f80::to_binary::<B32>(value, env);
-                if self.state.x87.raise(fl) {
+                let (back, _) = f80::from_binary::<B32>(bits, env);
+                let (sr, off) = self.ea();
+                if !self.x87_store_rounded(sr, off, 4, fl, value, back)? {
                     return Ok(());
                 }
-                let (sr, off) = self.ea();
                 self.write_mem(sr, off, 4, bits)?;
-                Flags::NONE
             }
             Arg::Mf64 => {
                 let (bits, fl) = f80::to_binary::<B64>(value, env);
-                if self.state.x87.raise(fl) {
+                let (back, _) = f80::from_binary::<B64>(bits, env);
+                let (sr, off) = self.ea();
+                if !self.x87_store_rounded(sr, off, 8, fl, value, back)? {
                     return Ok(());
                 }
-                let (sr, off) = self.ea();
                 self.write_mem(sr, off, 8, bits)?;
-                Flags::NONE
             }
             _ => {
                 // `m80fp` again: ten bytes out, unchanged.
                 let (sr, off) = self.ea();
                 self.write_f80(sr, off, value)?;
-                Flags::NONE
             }
-        };
-        if self.state.x87.raise(flags) {
-            return Ok(());
         }
         if pop {
             self.state.x87.pop();
         }
         Ok(())
+    }
+
+    /// Fault now if a store from an **empty** `ST(0)` could not be written.
+    ///
+    /// A stack underflow is recorded in the status word, and a store that
+    /// faults has not happened: the destination is asked before the unit
+    /// is touched, where the unit is about to be. With `ST(0)` occupied the
+    /// store's own write, or [`Exec::x87_store_rounded`], does the asking.
+    fn x87_store_reachable(&mut self, size: u64) -> Ex<()> {
+        if self.state.x87.occupied(0) {
+            return Ok(());
+        }
+        let (sr, off) = self.ea();
+        self.require_writable(sr, off, size)
+    }
+
+    /// What a store that converts does between computing its result and
+    /// writing it: fault if the destination cannot be written, record the
+    /// conversion's exceptions, and set `C1` if the value was rounded away
+    /// from zero. Returns whether the store goes ahead.
+    ///
+    /// The destination is asked first, so a store that would both fault and
+    /// raise a floating-point exception faults with the unit untouched. An
+    /// unmasked exception stops the store, except the precision exception
+    /// alone, which delivers its result like the arithmetic does (*Intel
+    /// SDM* volume 1 §8.5.6). `C1` is "set if result was rounded up; cleared
+    /// otherwise" on the `FST` and `FIST` pages, and what a processor means
+    /// by up is larger in magnitude: `stored` is the result converted back,
+    /// and it is compared with the value it came from.
+    fn x87_store_rounded(
+        &mut self,
+        sr: u8,
+        off: u64,
+        size: u64,
+        fl: Flags,
+        value: F80,
+        stored: F80,
+    ) -> Ex<bool> {
+        if fl.is_empty() {
+            // Exact: nothing to record, and the store itself will fault if
+            // it is going to.
+            return Ok(true);
+        }
+        self.require_writable(sr, off, size)?;
+        let unmasked = fl.to_x87_status() as u16 & self.state.x87.unmasked();
+        if unmasked & !sw::PE != 0 {
+            // Stopped before the result is rounded into place, so it is not
+            // inexact yet.
+            let mut early = Flags::NONE;
+            for flag in [
+                Flags::INVALID,
+                Flags::DENORMAL,
+                Flags::OVERFLOW,
+                Flags::UNDERFLOW,
+            ] {
+                if fl.contains(flag) {
+                    early |= flag;
+                }
+            }
+            self.state.x87.raise(early);
+            return Ok(false);
+        }
+        self.state.x87.raise(fl);
+        let magnitude = |v: F80| F80::new(v.sign_exp & 0x7fff, v.sig);
+        let grew = fl.contains(Flags::INEXACT)
+            && f80::compare(magnitude(stored), magnitude(value))
+                == Some(::core::cmp::Ordering::Greater);
+        self.set_c1(grew);
+        Ok(true)
     }
 
     /// `FIST`, `FISTP`, and with `truncate` `FISTTP`, which rounds toward
@@ -719,6 +880,7 @@ impl Exec<'_> {
             env
         };
         let bits = Self::int_bits(f.insn.dst);
+        self.x87_store_reachable(u64::from(bits / 8))?;
         let value = match self.x87_st(0) {
             (Some(value), _) => value,
             (None, false) => return Ok(()),
@@ -727,10 +889,11 @@ impl Exec<'_> {
             (None, true) => F80::INDEFINITE,
         };
         let (int, fl) = f80::to_signed(value, u32::from(bits), env);
-        if self.state.x87.raise(fl) {
+        let (back, _) = f80::from_signed(int, u32::from(bits), env);
+        let (sr, off) = self.ea();
+        if !self.x87_store_rounded(sr, off, u64::from(bits / 8), fl, value, back)? {
             return Ok(());
         }
-        let (sr, off) = self.ea();
         self.write_mem(sr, off, bits / 8, int as u64)?;
         if pop {
             self.state.x87.pop();
@@ -750,6 +913,7 @@ impl Exec<'_> {
     /// packed-decimal indefinite under a masked `IM`.
     fn x87_store_bcd(&mut self) -> Ex<()> {
         let (env, _) = self.x87_env();
+        self.x87_store_reachable(10)?;
         let value = match self.x87_st(0) {
             (Some(value), _) => value,
             (None, false) => return Ok(()),
@@ -758,12 +922,12 @@ impl Exec<'_> {
             (None, true) => F80::INDEFINITE,
         };
         let (bytes, fl) = f80::to_packed_bcd(value, env);
-        if self.state.x87.raise(fl) {
+        let back = f80::from_packed_bcd(bytes);
+        let (sr, off) = self.ea();
+        if !self.x87_store_rounded(sr, off, 10, fl, value, back)? {
             return Ok(());
         }
-        let (sr, off) = self.ea();
         self.write_f80(sr, off, F80::from_bytes(bytes))?;
-        self.state.x87.status &= !sw::C1;
         self.state.x87.pop();
         Ok(())
     }
@@ -880,10 +1044,33 @@ impl Exec<'_> {
 
     /// An unmasked precision exception alone delivers the rounded result
     /// before the pending fault (Intel SDM vol. 1 §8.5.6).
+    ///
+    /// An unmasked exception that is found in the operands — invalid, zero
+    /// divide, denormal — stops the instruction before there is a result, so
+    /// nothing a result would have raised is recorded with it: no overflow,
+    /// underflow or precision flag beside an unmasked denormal operand, and
+    /// no denormal beside an unmasked zero divide, which outranks it (*Intel
+    /// SDM* volume 1 §8.5, the precedence list).
     fn x87_finish(&mut self, dest: u8, r: RoundedResult, pop: bool) -> Ex<()> {
-        if self.state.x87.raise(r.flags)
-            && r.flags.to_x87_status() as u16 & self.state.x87.unmasked() != sw::PE
-        {
+        let unmasked = self.state.x87.unmasked();
+        let mut flags = r.flags;
+        let mut keep = Flags::NONE;
+        for early in [Flags::INVALID, Flags::DIV_BY_ZERO, Flags::DENORMAL] {
+            // A zero divide is reported alone: the dividend being a
+            // denormal is not mentioned beside it, masked or not.
+            if early == Flags::DENORMAL && flags.contains(Flags::DIV_BY_ZERO) {
+                flags = Flags(flags.0 & !Flags::DENORMAL.0);
+                break;
+            }
+            if flags.contains(early) {
+                keep |= early;
+                if early.to_x87_status() as u16 & unmasked != 0 {
+                    flags = keep;
+                    break;
+                }
+            }
+        }
+        if self.state.x87.raise(flags) && flags.to_x87_status() as u16 & unmasked != sw::PE {
             return Ok(());
         }
         self.x87_write_rounded(dest, r, pop)
@@ -934,15 +1121,10 @@ impl Exec<'_> {
             }
             return Ok(());
         };
-        // An unsupported encoding is not a value, so flipping its sign would
-        // be inventing one: the indefinite is the masked answer.
-        if matches!(f80::classify(value), f80::X87Class::Unsupported) {
-            if self.state.x87.raise(Flags::INVALID) {
-                return Ok(());
-            }
-            self.state.x87.set(0, F80::INDEFINITE);
-            return Ok(());
-        }
+        // One bit moves and nothing is looked at: an unsupported encoding
+        // has its sign changed like any other and raises nothing (observed
+        // on an AMD Zen 5 part; *Intel SDM* volume 2, `FCHS`, lists no
+        // invalid-operation case but the stack underflow).
         let sign_exp = if absolute {
             value.sign_exp & 0x7fff
         } else {
@@ -963,32 +1145,41 @@ impl Exec<'_> {
             Arg::Sti => Self::sti(f),
             _ => 0,
         };
-        let (a, may_write) = self.x87_st(dst_index);
-        let b = match f.insn.src {
-            Arg::St0 => {
-                let (v, w) = self.x87_st(0);
-                (v, w)
-            }
-            Arg::Sti => {
-                let (v, w) = self.x87_st(Self::sti(f));
-                (v, w)
-            }
+        // The memory operand is fetched first, because a fault there comes
+        // before anything the unit does, and looked at last: an empty
+        // destination is a stack underflow and nothing else, whatever the
+        // operand holds — no denormal-operand exception rides along with it.
+        let raw = match f.insn.src {
             Arg::Mf32 => {
                 let (sr, off) = self.ea();
-                let bits = self.read_mem(sr, off, 4)?;
-                let (v, fl) = f80::from_binary::<B32>(bits, env);
-                if self.state.x87.raise(fl) {
-                    return Ok(());
-                }
-                (Some(v), true)
+                Some((self.read_mem(sr, off, 4)?, false))
             }
-            _ => {
+            Arg::Mf64 => {
                 let (sr, off) = self.ea();
-                let bits = self.read_mem(sr, off, 8)?;
-                let (v, fl) = f80::from_binary::<B64>(bits, env);
-                if self.state.x87.raise(fl) {
+                Some((self.read_mem(sr, off, 8)?, true))
+            }
+            _ => None,
+        };
+        let (a, may_write) = self.x87_st(dst_index);
+        let mut memory_denormal = false;
+        let b = match raw {
+            None if f.insn.src == Arg::St0 => self.x87_st(0),
+            None => self.x87_st(Self::sti(f)),
+            Some(_) if a.is_none() => (Some(F80::ZERO), true),
+            Some((bits, wide)) => {
+                let (v, fl) = if wide {
+                    f80::from_binary::<B64>(bits, env)
+                } else {
+                    f80::from_binary::<B32>(bits, env)
+                };
+                // A signaling NaN is invalid here and now. A denormal is
+                // reported with the operation's own exceptions, below,
+                // because an invalid operation or a NaN in the other operand
+                // takes its place.
+                if fl.contains(Flags::INVALID) && self.state.x87.raise(Flags::INVALID) {
                     return Ok(());
                 }
+                memory_denormal = fl.contains(Flags::DENORMAL);
                 (Some(v), true)
             }
         };
@@ -1002,7 +1193,26 @@ impl Exec<'_> {
             }
             return Ok(());
         };
-        self.x87_finish(dst_index, Self::x87_binary(op, a, b, pc, env), pop)
+        let mut r = Self::x87_binary(op, a, b, pc, env);
+        if memory_denormal
+            && !r.flags.contains(Flags::INVALID)
+            && !r.flags.contains(Flags::DIV_BY_ZERO)
+            && !Self::x87_not_a_number(a)
+        {
+            r.flags |= Flags::DENORMAL;
+        }
+        self.x87_finish(dst_index, r, pop)
+    }
+
+    /// Whether `v` is a NaN or an encoding the unit does not support: the
+    /// operands that make an operation's answer a NaN whatever the other is,
+    /// and that keep a denormal beside them from being reported.
+    fn x87_not_a_number(v: F80) -> bool {
+        matches!(
+            f80::classify(v),
+            f80::X87Class::Unsupported
+                | f80::X87Class::Ieee(Category::SignalingNan | Category::QuietNan)
+        )
     }
 
     /// Integer operands have already been widened exactly. Every form
@@ -1123,6 +1333,19 @@ impl Exec<'_> {
             }
             return Ok(());
         };
+        // The push is checked before anything is written: with no room for
+        // the significand an unmasked fault leaves `ST(0)` as it was, and
+        // the masked response is the indefinite in **both** registers
+        // (rsemu/rsemu#335; observed on an AMD Zen 5 part).
+        if self.state.x87.occupied(7) {
+            if self.state.x87.stack_fault(true) {
+                return Ok(());
+            }
+            self.state.x87.set(0, F80::INDEFINITE);
+            self.state.x87.dec_top();
+            self.state.x87.set(0, F80::INDEFINITE);
+            return Ok(());
+        }
         let (exp, sig, fl) = f80::extract(a, env);
         if self.state.x87.raise(fl) {
             return Ok(());
@@ -1134,6 +1357,13 @@ impl Exec<'_> {
     /// `FPREM` and `FPREM1`.
     fn x87_remainder(&mut self, ieee: bool) -> Ex<()> {
         let (env, _) = self.x87_env();
+        // `C2` is cleared before anything else, so an instruction that an
+        // exception or an empty register stops still says "not
+        // incomplete"; and the quotient bits are written only where there
+        // is a quotient. A NaN in either operand, or an invalid operation —
+        // an infinite dividend, a zero divisor — leaves `C0` and `C3` as
+        // they were. Observed on an AMD Zen 5 part.
+        self.state.x87.status &= !sw::C2;
         let (a, aw) = self.x87_st(0);
         let (b, bw) = self.x87_st(1);
         let (Some(a), Some(b)) = (a, b) else {
@@ -1144,6 +1374,13 @@ impl Exec<'_> {
         };
         let r = f80::remainder(a, b, ieee, env);
         if self.state.x87.raise(r.flags) {
+            return Ok(());
+        }
+        if r.flags.contains(Flags::INVALID)
+            || Self::x87_not_a_number(a)
+            || Self::x87_not_a_number(b)
+        {
+            self.state.x87.set(0, r.value);
             return Ok(());
         }
         // The quotient's low three bits land in three condition codes that are
@@ -1175,26 +1412,25 @@ impl Exec<'_> {
         // whose row carries it in the *destination* slot because Intel writes
         // it as the only operand), and no operand at all — `FCOMPP` and
         // `FUCOMPP`, which always compare against `ST(1)`.
-        let (b, bw) = match f.insn.src {
+        //
+        // A memory operand is fetched first and looked at last, as in
+        // `x87_arith`: an empty `ST(0)` is a stack underflow whatever the
+        // operand holds.
+        let raw = match f.insn.src {
             Arg::Mf32 => {
                 let (sr, off) = self.ea();
-                let bits = self.read_mem(sr, off, 4)?;
-                let (v, fl) = f80::from_binary::<B32>(bits, env);
-                if self.state.x87.raise(fl) {
-                    return Ok(());
-                }
-                (Some(v), true)
+                Some((self.read_mem(sr, off, 4)?, false))
             }
             Arg::Mf64 => {
                 let (sr, off) = self.ea();
-                let bits = self.read_mem(sr, off, 8)?;
-                let (v, fl) = f80::from_binary::<B64>(bits, env);
-                if self.state.x87.raise(fl) {
-                    return Ok(());
-                }
-                (Some(v), true)
+                Some((self.read_mem(sr, off, 8)?, true))
             }
-            _ => {
+            _ => None,
+        };
+        let (a, aw) = self.x87_st(0);
+        let mut memory = Flags::NONE;
+        let (b, bw) = match raw {
+            None => {
                 let which = if f.insn.dst == Arg::Sti {
                     Self::sti(f)
                 } else {
@@ -1202,18 +1438,49 @@ impl Exec<'_> {
                 };
                 self.x87_st(which)
             }
-        };
-        let (a, aw) = self.x87_st(0);
-        let (Some(a), Some(b)) = (a, b) else {
-            if aw && bw {
-                // The masked response to comparing an empty register is the
-                // unordered result, which is the one a program tests for.
-                self.state.x87.set_condition(true, false, true, true);
-                self.x87_pop_n(pops);
+            Some(_) if a.is_none() => (Some(F80::ZERO), true),
+            Some((bits, wide)) => {
+                let (v, fl) = if wide {
+                    f80::from_binary::<B64>(bits, env)
+                } else {
+                    f80::from_binary::<B32>(bits, env)
+                };
+                // The conversion's exceptions are the comparison's: an
+                // invalid one outranks a denormal operand, and
+                // `x87_compare_values` is where that is decided.
+                memory = fl;
+                (Some(v), true)
             }
+        };
+        let (Some(a), Some(b)) = (a, b) else {
+            self.x87_compare_underflow(aw && bw, pops, false);
             return Ok(());
         };
+        if !memory.is_empty() {
+            return self.x87_compare_converted(a, b, memory, signalling, pops);
+        }
         self.x87_compare_values(a, b, signalling, pops, false)
+    }
+
+    /// A comparison against a memory operand whose conversion raised
+    /// `memory`: invalid for a signaling NaN, which the conversion has
+    /// already quieted, or denormal, which it has already normalised.
+    fn x87_compare_converted(
+        &mut self,
+        a: F80,
+        b: F80,
+        memory: Flags,
+        signalling: bool,
+        pops: u8,
+    ) -> Ex<()> {
+        if memory.contains(Flags::INVALID) {
+            if !self.state.x87.raise(Flags::INVALID) {
+                self.x87_pop_n(pops);
+            }
+            self.state.x87.set_condition(true, false, true, true);
+            return Ok(());
+        }
+        self.x87_compare_operands(a, b, signalling, pops, false, true)
     }
 
     /// `FICOM`/`FICOMP`: the same, against an integer in memory.
@@ -1228,10 +1495,7 @@ impl Exec<'_> {
         }
         let (a, may_write) = self.x87_st(0);
         let Some(a) = a else {
-            if may_write {
-                self.state.x87.set_condition(true, false, true, true);
-                self.x87_pop_n(u8::from(pop));
-            }
+            self.x87_compare_underflow(may_write, u8::from(pop), false);
             return Ok(());
         };
         self.x87_compare_values(a, b, true, u8::from(pop), false)
@@ -1241,9 +1505,7 @@ impl Exec<'_> {
     fn x87_test(&mut self) -> Ex<()> {
         let (a, may_write) = self.x87_st(0);
         let Some(a) = a else {
-            if may_write {
-                self.state.x87.set_condition(true, false, true, true);
-            }
+            self.x87_compare_underflow(may_write, 0, false);
             return Ok(());
         };
         self.x87_compare_values(a, F80::ZERO, true, 0, false)
@@ -1254,13 +1516,28 @@ impl Exec<'_> {
         let (a, aw) = self.x87_st(0);
         let (b, bw) = self.x87_st(Self::sti(f));
         let (Some(a), Some(b)) = (a, b) else {
-            if aw && bw {
-                self.set_unordered_flags();
-                self.x87_pop_n(u8::from(pop));
-            }
+            self.x87_compare_underflow(aw && bw, u8::from(pop), true);
             return Ok(());
         };
         self.x87_compare_values(a, b, signalling, u8::from(pop), true)
+    }
+
+    /// A comparison that found a register empty.
+    ///
+    /// The answer is "unordered" and it is given whether or not the invalid
+    /// operation is masked — the condition codes, or `ZF`, `PF` and `CF`,
+    /// all set — where the pops are the masked response alone. Observed on
+    /// an AMD Zen 5 part; the manual gives the unordered result for the
+    /// masked case and is silent on the other.
+    fn x87_compare_underflow(&mut self, masked: bool, pops: u8, to_flags: bool) {
+        if to_flags {
+            self.set_unordered_flags();
+        } else {
+            self.state.x87.set_condition(true, false, true, true);
+        }
+        if masked {
+            self.x87_pop_n(pops);
+        }
     }
 
     /// The shared body of every x87 comparison.
@@ -1271,6 +1548,20 @@ impl Exec<'_> {
         signalling: bool,
         pops: u8,
         to_flags: bool,
+    ) -> Ex<()> {
+        self.x87_compare_operands(a, b, signalling, pops, to_flags, false)
+    }
+
+    /// [`Exec::x87_compare_values`], told whether a memory operand was a
+    /// denormal before its conversion normalised it.
+    fn x87_compare_operands(
+        &mut self,
+        a: F80,
+        b: F80,
+        signalling: bool,
+        mut pops: u8,
+        to_flags: bool,
+        converted_denormal: bool,
     ) -> Ex<()> {
         use ::core::cmp::Ordering;
         let kind = |v: F80| match f80::classify(v) {
@@ -1285,7 +1576,23 @@ impl Exec<'_> {
         let any_nan = ka.is_some() || kb.is_some();
         let signalling_nan = ka == Some(true) || kb == Some(true);
         if (signalling_nan || (signalling && any_nan)) && self.state.x87.raise(Flags::INVALID) {
+            // Unordered all the same, as for an empty register; nothing is
+            // popped.
+            self.x87_compare_underflow(false, 0, to_flags);
             return Ok(());
+        }
+        // A denormal operand is reported by a comparison as by arithmetic
+        // (*Intel SDM* volume 2, `FCOM`: "#D One or both operands are
+        // denormal values"), where no NaN has made the comparison invalid.
+        // Unmasked, it leaves the answer behind it all the same — the
+        // comparison has no result to withhold — and only the pops are not
+        // made (observed on an AMD Zen 5 part).
+        let denormal = |v: F80| v.exp_field() == 0 && v.sig != 0;
+        if !any_nan
+            && (converted_denormal || denormal(a) || denormal(b))
+            && self.state.x87.raise(Flags::DENORMAL)
+        {
+            pops = 0;
         }
         let order = if any_nan { None } else { f80::compare(a, b) };
         if to_flags {
@@ -1380,17 +1687,22 @@ impl Exec<'_> {
             Op::FCMOVNBE => !self.flag(flags::CF) && !self.flag(flags::ZF),
             _ => !self.flag(flags::PF),
         };
-        if !take {
-            return Ok(());
-        }
-        let (value, may_write) = self.x87_st(Self::sti(f));
-        let Some(value) = value else {
-            if may_write {
+        // Both registers are checked whether or not the move is made: an
+        // empty source or an empty `ST(0)` is a stack underflow, and the
+        // masked response puts the indefinite in `ST(0)` (rsemu/rsemu#335:
+        // `DA C7` with `ST(7)` empty; observed on an AMD Zen 5 part with
+        // the condition true and false).
+        let i = Self::sti(f);
+        if !self.state.x87.occupied(0) || !self.state.x87.occupied(i) {
+            if !self.state.x87.stack_fault(false) {
                 self.state.x87.set(0, F80::INDEFINITE);
             }
             return Ok(());
-        };
-        self.state.x87.set(0, value);
+        }
+        if take {
+            let value = self.state.x87.raw(i);
+            self.state.x87.set(0, value);
+        }
         Ok(())
     }
 
@@ -1428,16 +1740,23 @@ impl Exec<'_> {
         let x = self.state.x87;
         let step = if wide { 4 } else { 2 };
         let at = |n: u64| off.wrapping_add(n * step);
-        self.write_mem(sr, at(0), step as u8, u64::from(x.control))?;
-        self.write_mem(sr, at(1), step as u8, u64::from(x.status))?;
-        self.write_mem(sr, at(2), step as u8, u64::from(x.tag))?;
+        // The 32-bit image keeps each 16-bit word in a doubleword, and the
+        // half the manual's figure marks reserved is written as ones for
+        // the control, status and tag words and the operand selector
+        // (rsemu/rsemu#335: `D9 36` begins `7f 03 ff ff`). Observed on an
+        // AMD Zen 5 part, and what a 387 writes too; the selector-and-opcode
+        // doubleword has its top five bits clear.
+        let fill = if wide { 0xffff_0000u64 } else { 0 };
+        self.write_mem(sr, at(0), step as u8, u64::from(x.control) | fill)?;
+        self.write_mem(sr, at(1), step as u8, u64::from(x.status) | fill)?;
+        self.write_mem(sr, at(2), step as u8, u64::from(x.tag) | fill)?;
         if wide {
             self.write_mem(sr, at(3), 4, x.last_ip & 0xffff_ffff)?;
             // The selector and the eleven opcode bits share a doubleword.
             let sel = u64::from(x.last_cs) | (u64::from(x.last_op & 0x7ff) << 16);
             self.write_mem(sr, at(4), 4, sel)?;
             self.write_mem(sr, at(5), 4, x.last_dp & 0xffff_ffff)?;
-            self.write_mem(sr, at(6), 4, u64::from(x.last_ds))?;
+            self.write_mem(sr, at(6), 4, u64::from(x.last_ds) | fill)?;
         } else {
             self.write_mem(sr, at(3), 2, x.last_ip & 0xffff)?;
             self.write_mem(sr, at(4), 2, u64::from(x.last_cs))?;
@@ -1452,8 +1771,31 @@ impl Exec<'_> {
         let (sr, off) = self.ea();
         let wide = Self::env_wide(f);
         self.read_env(sr, off, wide)?;
+        self.x87_retag();
         self.x87_resummarise();
         Ok(())
+    }
+
+    /// After `FLDENV` or `FRSTOR` on a part that keeps one bit of tag a
+    /// register: every register the image did not mark empty is tagged by
+    /// what it holds.
+    ///
+    /// A part with `FXSAVE` keeps the abridged tag word and derives the
+    /// two-bit tags whenever it stores them (*Intel SDM* volume 1 §10.5.1.1
+    /// and table 10-2), so a "valid" tag loaded over a NaN comes back out of
+    /// `FNSTENV` as "special". An earlier part holds the two bits it was
+    /// given, and is left to.
+    fn x87_retag(&mut self) {
+        if !self.cfg.features.fxsr {
+            return;
+        }
+        let x = &mut self.state.x87;
+        for p in 0..8u8 {
+            if !matches!(x.tag_at(p), Tag::Empty) {
+                let tag = Tag::of(x.regs[usize::from(p)]);
+                x.set_tag_at(p, tag);
+            }
+        }
     }
 
     /// The reading half of [`Exec::write_env`].
@@ -1537,6 +1879,7 @@ impl Exec<'_> {
             }
             Ok(())
         })?;
+        self.x87_retag();
         self.x87_resummarise();
         Ok(())
     }

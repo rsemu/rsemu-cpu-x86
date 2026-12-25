@@ -9551,13 +9551,13 @@ mod fp {
         code.extend_from_slice(&disp32(0, fpat::DATA));
         code.push(0xdd);
         code.extend_from_slice(&disp32(0, fpat::DATA + 8));
-        code.extend_from_slice(&[0xd9, 0xf8, 0xdd]); // fprem ; fstp qword
-        code.extend_from_slice(&disp32(3, fpat::OUT));
-        code.push(0xf4);
+        // No store after it: `FSTP` has `C1` for its own rounding and would
+        // clear the quotient bit kept there.
+        code.extend_from_slice(&[0xd9, 0xf8, 0xf4]); // fprem
         run(&pc, &code);
         assert_eq!(
-            read64(&pc, fpat::OUT),
-            0x3ff0_0000_0000_0000,
+            pc.cpu.x87().raw(0),
+            F80::new(0x3fff, 1 << 63),
             "13 mod 4 = 1"
         );
         let st = pc.cpu.x87().status;
@@ -9641,6 +9641,282 @@ mod fp {
             *byte = pc.ram.read_u8(fpat::OUT + i as u64).unwrap();
         }
         F80::from_bytes(b)
+    }
+
+    // -- What a processor does that the manual leaves open, or that was
+    // -- read wrongly: rsemu/rsemu#335. Each is what an AMD Zen 5 part was
+    // -- seen to do, one instruction at a time (`tests/x86_native_diff.rs`).
+
+    /// Write an extended value at `addr`.
+    fn write80(pc: &Pc, addr: u64, value: F80) {
+        for (i, byte) in value.to_bytes().iter().enumerate() {
+            pc.ram.write_u8(addr + i as u64, *byte).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_conditional_move_from_an_empty_register_is_a_stack_underflow() {
+        // `DA C1`, `FCMOVB ST(0), ST(1)`, with `ST(1)` empty — and with the
+        // carry clear, so the move would not have been made. (On a part
+        // that has the conditional moves, which a 486 does not.)
+        let pc = ssepc();
+        let mut code = prologue(&pc, cw::RESET);
+        code.extend_from_slice(&[0xd9, 0xe8, 0xf8, 0xda, 0xc1, 0xf4]); // fld1 ; clc
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.raw(0), F80::INDEFINITE);
+        assert_eq!(x.status & (sw::IE | sw::SF), sw::IE | sw::SF);
+        assert_eq!(x.status & sw::C1, 0, "an underflow");
+        assert_eq!(x.top(), 7, "nothing pushed or popped");
+        // The other way about: `ST(0)` empty and the source there.
+        let pc = ssepc();
+        let mut code = prologue(&pc, cw::RESET);
+        // fld1 ; fld1 ; ffree st(0) ; stc ; fcmovb st(0), st(1)
+        code.extend_from_slice(&[0xd9, 0xe8, 0xd9, 0xe8, 0xdd, 0xc0, 0xf9, 0xda, 0xc1, 0xf4]);
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.raw(0), F80::INDEFINITE);
+        assert_eq!(x.status & (sw::IE | sw::SF), sw::IE | sw::SF);
+    }
+
+    #[test]
+    fn a_load_of_an_empty_register_onto_a_full_stack_is_an_underflow() {
+        // Eight values, then a hole at `ST(4)`: `D9 C4` finds its source
+        // empty and `ST(7)` not. The underflow is the fault reported.
+        let pc = x87pc();
+        let mut code = prologue(&pc, cw::RESET);
+        for _ in 0..8 {
+            code.extend_from_slice(&[0xd9, 0xe8]);
+        }
+        code.extend_from_slice(&[0xdd, 0xc4, 0xd9, 0xc4, 0xf4]); // ffree st(4) ; fld st(4)
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.status & (sw::IE | sw::SF), sw::IE | sw::SF);
+        assert_eq!(x.status & sw::C1, 0, "not an overflow");
+        assert_eq!(x.top(), 7, "pushed all the same");
+        assert_eq!(x.raw(0), F80::INDEFINITE);
+        assert_eq!(x.tag_at(7), Tag::Special);
+    }
+
+    #[test]
+    fn a_store_says_in_c1_whether_it_rounded_up() {
+        // log10(2) is `...f799` in the extended format: its low eleven bits
+        // are past halfway, so the double it is stored as is the larger.
+        let pc = x87pc();
+        let mut code = prologue(&pc, cw::RESET);
+        code.extend_from_slice(&[0xd9, 0xec, 0xdd]); // fldlg2 ; fst qword
+        code.extend_from_slice(&disp32(2, fpat::OUT));
+        code.push(0xf4);
+        run(&pc, &code);
+        assert_eq!(read64(&pc, fpat::OUT), 0x3fd3_4413_509f_79ff);
+        let st = pc.cpu.x87().status;
+        assert_ne!(st & sw::C1, 0, "rounded up");
+        assert_ne!(st & sw::PE, 0);
+        // pi * log2(e) is 4.53: `FISTP m16` stores 5.
+        let pc = x87pc();
+        let mut code = prologue(&pc, cw::RESET);
+        code.extend_from_slice(&[0xd9, 0xeb, 0xd9, 0xea, 0xde, 0xc9, 0xdf]);
+        code.extend_from_slice(&disp32(3, fpat::OUT));
+        code.push(0xf4);
+        run(&pc, &code);
+        assert_eq!(read64(&pc, fpat::OUT) & 0xffff, 5);
+        assert_ne!(pc.cpu.x87().status & sw::C1, 0, "rounded up");
+        // And a store that is exact clears what was there: pi rounds down
+        // to an integer, 3, and before it the product set `C1` or did not.
+        let pc = x87pc();
+        let mut code = prologue(&pc, cw::RESET);
+        code.extend_from_slice(&[0xd9, 0xec, 0xdd]); // fldlg2 ; fst qword (C1 set)
+        code.extend_from_slice(&disp32(2, fpat::OUT));
+        code.extend_from_slice(&[0xd9, 0xeb, 0xdf]); // fldpi ; fistp word
+        code.extend_from_slice(&disp32(3, fpat::OUT));
+        code.push(0xf4);
+        run(&pc, &code);
+        assert_eq!(read64(&pc, fpat::OUT) & 0xffff, 3);
+        assert_eq!(pc.cpu.x87().status & sw::C1, 0, "rounded down");
+    }
+
+    #[test]
+    fn the_constants_are_rounded_as_the_rounding_control_says() {
+        let constant = |control: u16, second: u8| {
+            let pc = x87pc();
+            let mut code = prologue(&pc, control);
+            code.extend_from_slice(&[0xd9, second, 0xf4]);
+            run(&pc, &code);
+            let x = pc.cpu.x87();
+            assert_eq!(x.status & sw::PE, 0, "and no precision exception");
+            x.raw(0).sig
+        };
+        let down = cw::RESET & !cw::RC | (1 << cw::RC_SHIFT);
+        let up = cw::RESET & !cw::RC | (2 << cw::RC_SHIFT);
+        let chop = cw::RESET | cw::RC;
+        // FLDL2T: the nearest value is below log2(10).
+        assert_eq!(constant(cw::RESET, 0xe9), 0xd49a_784b_cd1b_8afe);
+        assert_eq!(constant(up, 0xe9), 0xd49a_784b_cd1b_8aff);
+        assert_eq!(constant(down, 0xe9), 0xd49a_784b_cd1b_8afe);
+        assert_eq!(constant(chop, 0xe9), 0xd49a_784b_cd1b_8afe);
+        // FLDLG2, and the other three with it: the nearest value is above.
+        assert_eq!(constant(cw::RESET, 0xec), 0x9a20_9a84_fbcf_f799);
+        assert_eq!(constant(up, 0xec), 0x9a20_9a84_fbcf_f799);
+        assert_eq!(constant(down, 0xec), 0x9a20_9a84_fbcf_f798);
+        assert_eq!(constant(chop, 0xec), 0x9a20_9a84_fbcf_f798);
+        assert_eq!(constant(down, 0xea), 0xb8aa_3b29_5c17_f0bb, "FLDL2E");
+        assert_eq!(constant(chop, 0xeb), 0xc90f_daa2_2168_c234, "FLDPI");
+        assert_eq!(constant(down, 0xed), 0xb172_17f7_d1cf_79ab, "FLDLN2");
+        // One and zero are exact.
+        assert_eq!(constant(down, 0xe8), 1 << 63);
+    }
+
+    #[test]
+    fn the_wide_environment_fills_its_reserved_halves_with_ones() {
+        // `D9 /6` at the 32-bit operand size: seven doublewords, and the
+        // words in the first three and the last are sixteen bits each.
+        let pc = x87pc();
+        let mut code = alloc::vec![0xdb, 0xe3, 0xd9];
+        code.extend_from_slice(&disp32(6, fpat::OUT));
+        code.push(0xf4);
+        run(&pc, &code);
+        assert_eq!(read64(&pc, fpat::OUT), 0xffff_0000_ffff_037f, "FCW, FSW");
+        assert_eq!(
+            read64(&pc, fpat::OUT + 8) & 0xffff_ffff,
+            0xffff_ffff,
+            "the tag word of an empty stack"
+        );
+        assert_eq!(read64(&pc, fpat::OUT + 24) >> 16 & 0xffff, 0xffff, "FDS");
+        // The 16-bit image has no halves to fill.
+        let pc = x87pc();
+        write64(&pc, fpat::OUT, 0);
+        let mut code = alloc::vec![0xdb, 0xe3, 0x66, 0xd9];
+        code.extend_from_slice(&disp32(6, fpat::OUT));
+        code.push(0xf4);
+        run(&pc, &code);
+        assert_eq!(read64(&pc, fpat::OUT) & 0xffff_ffff_ffff, 0xffff_0000_037f);
+    }
+
+    #[test]
+    fn fninit_empties_the_registers_without_clearing_them() {
+        let pc = x87pc();
+        let code = [0xdb, 0xe3, 0xd9, 0xe8, 0xdb, 0xe3, 0xf4]; // fld1 between two
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.tag, 0xffff);
+        assert_eq!(x.top(), 0);
+        assert_eq!(x.regs[7], F80::new(0x3fff, 1 << 63), "still there");
+    }
+
+    #[test]
+    fn fxtract_with_no_room_for_its_second_result_leaves_two_indefinites() {
+        let pc = x87pc();
+        let mut code = prologue(&pc, cw::RESET);
+        for _ in 0..8 {
+            code.extend_from_slice(&[0xd9, 0xe8]);
+        }
+        code.extend_from_slice(&[0xd9, 0xf4, 0xf4]);
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.status & (sw::IE | sw::SF), sw::IE | sw::SF);
+        assert_ne!(x.status & sw::C1, 0, "an overflow");
+        assert_eq!(x.raw(0), F80::INDEFINITE);
+        assert_eq!(x.raw(1), F80::INDEFINITE);
+    }
+
+    #[test]
+    fn a_stack_underflow_is_reported_without_the_operand_s_own_exception() {
+        // `FADD m32` of a denormal into an empty `ST(0)`.
+        let pc = x87pc();
+        write64(&pc, fpat::DATA, 1);
+        let mut code = prologue(&pc, cw::RESET);
+        code.push(0xd8);
+        code.extend_from_slice(&disp32(0, fpat::DATA));
+        code.push(0xf4);
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.status & (sw::EXCEPTIONS | sw::SF), sw::IE | sw::SF);
+        assert_eq!(x.raw(0), F80::INDEFINITE);
+    }
+
+    #[test]
+    fn a_comparison_reports_a_denormal_operand() {
+        let pc = x87pc();
+        write80(&pc, fpat::DATA, F80::new(0, 1));
+        let mut code = prologue(&pc, cw::RESET);
+        code.push(0xdb); // fld tword: no exception of its own
+        code.extend_from_slice(&disp32(5, fpat::DATA));
+        code.extend_from_slice(&[0xd9, 0xe4, 0xf4]); // ftst
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.status & sw::EXCEPTIONS, sw::DE);
+        assert_eq!(
+            x.status & (sw::C0 | sw::C2 | sw::C3),
+            0,
+            "greater than zero"
+        );
+    }
+
+    #[test]
+    fn a_zero_divide_is_reported_without_the_denormal_beside_it() {
+        let pc = x87pc();
+        write80(&pc, fpat::DATA, F80::new(0, 1));
+        let mut code = prologue(&pc, cw::RESET);
+        code.extend_from_slice(&[0xd9, 0xee, 0xdb]); // fldz ; fld tword
+        code.extend_from_slice(&disp32(5, fpat::DATA));
+        code.extend_from_slice(&[0xd8, 0xf1, 0xf4]); // fdiv st(0), st(1)
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.status & sw::EXCEPTIONS, sw::ZE);
+        assert_eq!(x.raw(0), F80::new(0x7fff, 1 << 63));
+    }
+
+    #[test]
+    fn fchs_and_fabs_move_the_sign_of_an_unsupported_encoding_and_nothing_else() {
+        // An unnormal: a biased exponent and no integer bit.
+        let pc = x87pc();
+        write80(&pc, fpat::DATA, F80::new(0x3fff, 1));
+        let mut code = prologue(&pc, cw::RESET);
+        code.push(0xdb);
+        code.extend_from_slice(&disp32(5, fpat::DATA));
+        code.extend_from_slice(&[0xd9, 0xe0, 0xf4]); // fchs
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.raw(0), F80::new(0xbfff, 1));
+        assert_eq!(x.status & sw::EXCEPTIONS, 0);
+    }
+
+    #[test]
+    fn the_encodings_no_instruction_page_lists_are_executed() {
+        // `DF C0`, FFREEP: free and pop.
+        let pc = x87pc();
+        run(&pc, &[0xdb, 0xe3, 0xd9, 0xe8, 0xdf, 0xc0, 0xf4]);
+        let x = pc.cpu.x87();
+        assert_eq!((x.tag, x.top()), (0xffff, 0));
+        // `D9 D9`, the store-and-pop that checks nothing: with `ST(0)`
+        // empty it pops, stores nothing and raises nothing.
+        let pc = x87pc();
+        run(&pc, &[0xdb, 0xe3, 0xd9, 0xd9, 0xf4]);
+        let x = pc.cpu.x87();
+        assert_eq!((x.tag, x.top(), x.status & sw::EXCEPTIONS), (0xffff, 1, 0));
+        // And with a value there it is an `FSTP`.
+        let pc = x87pc();
+        run(&pc, &[0xdb, 0xe3, 0xd9, 0xee, 0xd9, 0xe8, 0xd9, 0xd9, 0xf4]);
+        let x = pc.cpu.x87();
+        assert_eq!(x.top(), 7);
+        assert_eq!(
+            x.raw(0),
+            F80::new(0x3fff, 1 << 63),
+            "the one, over the zero"
+        );
+        // `DF C9`, `DF D1`, `DF D9`: FXCH and two more FSTPs.
+        let pc = x87pc();
+        run(&pc, &[0xdb, 0xe3, 0xd9, 0xee, 0xd9, 0xe8, 0xdf, 0xc9, 0xf4]);
+        assert_eq!(pc.cpu.x87().raw(0), F80::ZERO);
+        let pc = x87pc();
+        run(&pc, &[0xdb, 0xe3, 0xd9, 0xee, 0xd9, 0xe8, 0xdf, 0xd1, 0xf4]);
+        assert_eq!(pc.cpu.x87().top(), 7);
+        // `DB E0`, `DB E1`, `DB E4`: FENI, FDISI and FSETPM do nothing, and
+        // do not wait for a pending exception either.
+        let pc = x87pc();
+        run(&pc, &[0xdb, 0xe3, 0xdb, 0xe0, 0xdb, 0xe1, 0xdb, 0xe4, 0xf4]);
+        assert_eq!(pc.regs().rip, at::CODE0 + 9);
+        assert_eq!(pc.cpu.x87().status, 0);
     }
 
     #[test]
@@ -9748,9 +10024,12 @@ mod fp {
         let sin_one = |control: u16| {
             let pc = x87pc();
             let mut code = prologue(&pc, control);
-            code.extend_from_slice(&[0xd9, 0xe8, 0xd9, 0xfe]); // fld1 ; fsin
-            let v = store_and_read(&pc, code);
-            (v.sig, pc.cpu.x87().status & sw::C1 != 0)
+            // Read in place: a store after it would put its own answer,
+            // "exact", in `C1`.
+            code.extend_from_slice(&[0xd9, 0xe8, 0xd9, 0xfe, 0xf4]); // fld1 ; fsin
+            run(&pc, &code);
+            let x = pc.cpu.x87();
+            (x.raw(0).sig, x.status & sw::C1 != 0)
         };
         let down = cw::RESET & !cw::RC | (1 << cw::RC_SHIFT);
         let up = cw::RESET & !cw::RC | (2 << cw::RC_SHIFT);
