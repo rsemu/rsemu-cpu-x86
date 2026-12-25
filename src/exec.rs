@@ -5168,19 +5168,28 @@ impl<'a> Exec<'a> {
         // Everything the instruction can fault on is asked first, so that
         // one that faults has pushed nothing: the pushes — the frame
         // pointer, a pointer for each enclosing level, and the new frame's
-        // own — and then the stack pointer it ends with, of which the
-        // instruction page says `#PF` "if a write using the final value of
-        // the stack pointer (within the current stack segment) would cause
-        // a page fault" and `#SS(0)` "if the new value of the SP or ESP
-        // register is outside the stack segment limit" (*Intel SDM* volume
-        // 2, `ENTER`).
+        // own — the loads of the enclosing frames' pointers, and then the
+        // stack pointer it ends with, of which the instruction page says
+        // `#PF` "if a write using the final value of the stack pointer
+        // (within the current stack segment) would cause a page fault" and
+        // `#SS(0)` "if the new value of the SP or ESP register is outside
+        // the stack segment limit" (*Intel SDM* volume 2, `ENTER`).
+        //
+        // That last write is real at every nesting level, zero included,
+        // and is as wide as the operand: on an AMD Zen 5 part `enter
+        // 0x8000, 0` faults with the page-fault error code of a write when
+        // any of the eight bytes at the new `RSP` is unmapped or read-only,
+        // and runs when the page below them is. (That part has made its
+        // pushes by then, which this core does not copy: see
+        // `docs/cpu/x86.md` on stores that tear.)
+        //
+        // They are asked in the order the instruction would reach them, so
+        // that the fault is the one a processor reports: the frame pointer's
+        // push, then for each enclosing level its load and its push, then
+        // the new frame pointer's push, then the final stack pointer. A
+        // display read through a non-canonical `RBP` is `#SS` there even
+        // when the frame of locals would also have run off the stack.
         let pushes = u64::from(size) * (1 + u64::from(level));
-        self.require_pushes(pushes)?;
-        if frame != 0 && !self.legacy() {
-            let width = self.stack_addr_size();
-            let end = self.sp().wrapping_sub(pushes).wrapping_sub(frame) & Self::mask(width);
-            self.require_writable(seg::SS, end, u64::from(size))?;
-        }
         // The enclosing frames' pointers are loaded before the first push
         // for the same reason, where no push could have changed what they
         // load: the display they come from is above the stack pointer in
@@ -5197,11 +5206,19 @@ impl<'a> Exec<'a> {
         let apart =
             !self.legacy() && from >= span && sp >= pushes && (from - span >= sp || from <= low);
         let mut loaded = [0u64; 31];
-        if apart {
+        if apart && copies > 0 {
+            self.require_pushes(u64::from(size))?;
             for i in 0..copies {
                 let at = from.wrapping_sub((i + 1) * u64::from(size)) & Self::mask(stack);
                 loaded[i as usize] = self.read_mem(seg::SS, at, size)?;
+                self.require_pushes(u64::from(size) * (i + 2))?;
             }
+        }
+        self.require_pushes(pushes)?;
+        if frame != 0 && !self.legacy() {
+            let width = self.stack_addr_size();
+            let end = self.sp().wrapping_sub(pushes).wrapping_sub(frame) & Self::mask(width);
+            self.require_writable(seg::SS, end, u64::from(size))?;
         }
         self.push(bp, size)?;
         let frame_ptr = self.sp();

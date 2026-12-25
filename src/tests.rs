@@ -5756,6 +5756,26 @@ mod long_mode {
             assert_eq!(run64(&code).regs().rdx, VALUE, "{shift:02x?}");
         }
     }
+
+    /// `ENTER` reaches its faults in the order a processor does: the load
+    /// of an enclosing frame's pointer through a non-canonical `RBP` is
+    /// `#SS` before the frame of locals is asked about, and `LEAVE` through
+    /// one is `#SS` too (rsemu/rsemu#335, group 4: `40 C8 78 DE 03`, `C9`).
+    #[test]
+    fn enter_and_leave_through_a_non_canonical_frame_pointer_are_stack_faults() {
+        let features = Variant::X86_64.features();
+        let bad = movabs(5, 0x8000_0000_0000_0000);
+        for tail in [
+            &[0x40, 0xc8, 0x78, 0xde, 0x03][..], // enter 0xde78, 3
+            &[0xc8, 0x08, 0x00, 0x02],           // enter 8, 2
+            &[0xc9],                             // leave
+            &[0x45, 0xc9],
+        ] {
+            let mut code = bad.clone();
+            code.extend_from_slice(tail);
+            faults64(features, 12, &code);
+        }
+    }
     }
 
     /// Run `code` in 64-bit mode on a part with `features` and require that
