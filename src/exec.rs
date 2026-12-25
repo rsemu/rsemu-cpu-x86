@@ -4481,6 +4481,14 @@ impl<'a> Exec<'a> {
                 }
             }
             Op::LEA => {
+                // A register is not an address: "#UD If source operand is
+                // not a memory location" (*Intel SDM* volume 2, `LEA`), in
+                // every mode. An 8086 has no invalid-opcode exception and
+                // stores the address its last instruction computed, which is
+                // what the corpus holds it to.
+                if f.rm_is_register() && !self.legacy() {
+                    return Err(Fault::bare(VEC_UD));
+                }
                 let offset = self.ea().1;
                 // The address size decides how much of the address exists; the
                 // operand size decides how much of it is stored.

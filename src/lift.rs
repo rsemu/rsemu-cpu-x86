@@ -2593,9 +2593,10 @@ impl<'a> Lifter<'a> {
             }
             // `Ob`/`Ov`: the address is the immediate and there is no ModRM
             // byte at all. A ModRM byte that selects a *register* reaches here
-            // only through an encoding with no memory form — `LEA` with a mode
-            // field of three, which a 386 answers with the address it never
-            // computed — and `Exec::ea` answers zero for the same reason.
+            // only through an encoding with no memory form, none of which
+            // has a plan (`LEA` with a mode field of three is `#UD`, and the
+            // interpreter's) — and `Exec::ea` answers zero for the same
+            // reason.
             Some(_) => self.zero(),
             None => self.konst(f.imm & mask_of(f.addrsize)),
         };
@@ -4096,6 +4097,9 @@ fn classify(world: &World, f: &Fields, next_eip: u64) -> Option<Plan> {
             signed: f.opsize == 8,
             src_size: 4,
         },
+        // `LEA` with a register operand is `#UD`, which is the interpreter's
+        // to raise.
+        Op::LEA if f.rm_is_register() => return None,
         Op::LEA => Plan::Lea,
         Op::ROL | Op::ROR | Op::RCL | Op::RCR | Op::SHL | Op::SHR | Op::SAR => {
             let count = match insn.src {

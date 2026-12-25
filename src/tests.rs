@@ -5656,6 +5656,31 @@ mod long_mode {
         }
     }
 
+    /// `mov r64, imm64`, for the tests below.
+    fn movabs(reg: u8, value: u64) -> Vec<u8> {
+        let mut code = alloc::vec![0x48 | (reg >> 3), 0xb8 | (reg & 7)];
+        code.extend_from_slice(&value.to_le_bytes());
+        code
+    }
+
+    /// `8D` with a register operand is `#UD` (*Intel SDM* volume 2, `LEA`:
+    /// "#UD If source operand is not a memory location"), whatever the
+    /// prefixes and whichever registers the two fields name
+    /// (rsemu/rsemu#335, group 1).
+    #[test]
+    fn lea_of_a_register_is_an_invalid_opcode() {
+        let features = Variant::X86_64.features();
+        for code in [
+            &[0x8d, 0xc0][..],
+            &[0x48, 0x8d, 0xe8],
+            &[0x66, 0x44, 0x8d, 0xf1],
+            &[0x8d, 0xff],
+        ] {
+            faults64(features, 6, code);
+        }
+    }
+    }
+
     /// Run `code` in 64-bit mode on a part with `features` and require that
     /// it raises `vector`, taken by a handler that halts.
     pub(super) fn faults64(features: Features, vector: u64, code: &[u8]) {
