@@ -10,6 +10,12 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.11](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.10...v0.4.11) - 2026-12-26
+
+### Fixed
+
+- *(cpu-x86)* rank a signaling NaN in an x87 memory operand before it is quiet
+- *(cpu-x86)* deliver the x87 result of an unmasked overflow or underflow
 ## [0.4.10](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.9...v0.4.10) - 2026-12-25
 
 ### Fixed
