@@ -22,12 +22,42 @@
 //!
 //! # What an unmasked exception does
 //!
-//! An invalid operation leaves the operands for the handler (§8.5.1 and
-//! §11.5.3). A precision exception alone on x87 basic arithmetic still
-//! writes the rounded result, updates `C1` and completes any pop (§8.5.6).
-//! x87 then defers the exception. `ES` and `B` go up and the fault
-//! waits for the next floating-point instruction. SSE raises `#XM` on the
-//! spot, and only if `CR4.OSXMMEXCPT` says the operating system installed a
+//! On x87 it depends on where the exception was found.
+//!
+//! * **In the operands** — an invalid operation, a zero divide, a denormal
+//!   operand: the instruction stops with the operands left for the handler
+//!   (*Intel SDM* volume 1 §8.5.1 to §8.5.3), and nothing its result would
+//!   have raised is recorded.
+//! * **In the result, with a register to put it in** — precision, overflow,
+//!   underflow: the result is delivered, `C1` says whether it was rounded
+//!   up, and any pop or push is completed. For precision alone that is the
+//!   ordinary rounded result (§8.5.6). For an overflow or underflow it is
+//!   the exact result rounded to the precision in force **with an unbounded
+//!   exponent**, and its exponent then moved 24576 binades back into range
+//!   — down after an overflow, up after an underflow — so the handler has a
+//!   number that has lost nothing but its scale (§8.5.4, §8.5.5). `PE` is
+//!   set beside `OE` or `UE` only if that rounding was inexact. And an
+//!   unmasked underflow needs only a *tiny* result, not an inexact one: the
+//!   exact sum of two denormals raises it, as does the exact, denormal
+//!   remainder `FPREM` leaves.
+//! * **In the result of a store to memory** — `FST`/`FSTP` to `m32fp` or
+//!   `m64fp`: nothing is stored, nothing is popped, and the flag is set
+//!   without `PE`. Tiny is again enough for the underflow.
+//!
+//! `FSCALE` can leave the range by more than one adjustment covers. Then the
+//! result is an infinity or a zero of the right sign (§8.5.4, §8.5.5), and —
+//! which the manual does not say, and an AMD Zen 5 part does — in every
+//! rounding direction, with `PE` set, and `C1` set for the infinity and
+//! clear for the zero.
+//!
+//! The arithmetic that knows the unrounded result is [`rsemu_float`]'s:
+//! [`trapped`] and [`elementary::trapped`] take the two masks and hand back
+//! the adjusted result, and `Exec::x87_finish` writes it.
+//!
+//! Either way x87 defers the exception itself: `ES` and `B` go up and the
+//! fault waits for the next floating-point instruction. SSE raises `#XM` on
+//! the spot, leaving its destination alone whatever the exception (§11.5.3),
+//! and only if `CR4.OSXMMEXCPT` says the operating system installed a
 //! handler for it — otherwise it is `#UD`, which is Intel's way of making a
 //! kernel that forgot to set the bit fail loudly rather than at random.
 //!
@@ -40,7 +70,9 @@
 //! apply to them — it governs a closed list of instructions (*Intel SDM*
 //! volume 1 §8.1.5.2) — so they always round to 64 bits, in the direction
 //! `RC` names. Like the basic arithmetic they report an increase in
-//! magnitude through `C1`.
+//! magnitude through `C1`, and like it they deliver their result under an
+//! unmasked precision, overflow or underflow exception — adjusted, for the
+//! last two — as a processor is seen to.
 //!
 //! Three choices the manual leaves open, made here and recorded:
 //!
@@ -69,7 +101,7 @@
 
 use rsemu_core::sync;
 use rsemu_float::elementary;
-use rsemu_float::x87::{self as f80, F80, Precision, RoundedResult, rounded};
+use rsemu_float::x87::{self as f80, F80, Precision, RoundedResult, rounded, trapped};
 use rsemu_float::{B32, B64, Category, Env, Flags, Round, binary};
 
 use super::exec::{Ex, Exec, Fault, VEC_GP, VEC_MF, VEC_NM, VEC_SS, VEC_UD, VEC_XM};
@@ -410,8 +442,9 @@ impl Exec<'_> {
                     }
                     return Ok(());
                 };
-                let r = elementary::exp2m1(a, Precision::Extended, env);
-                self.x87_finish_elementary(0, r, false)
+                let unmasked = self.x87_trapped();
+                let r = elementary::trapped::exp2m1(a, Precision::Extended, env, unmasked);
+                self.x87_finish(0, r, false)
             }
             Op::FPATAN | Op::FYL2X | Op::FYL2XP1 => self.x87_dyadic(op),
             Op::FXCH => self.x87_exchange(f),
@@ -609,6 +642,20 @@ impl Exec<'_> {
         (self.state.x87.env(), self.state.x87.precision())
     }
 
+    /// Which of overflow and underflow the control word leaves unmasked: the
+    /// two whose unmasked response is a different *result*, which the
+    /// arithmetic therefore has to be told about ([`trapped`]).
+    fn x87_trapped(&self) -> Flags {
+        let unmasked = self.state.x87.unmasked();
+        let mut flags = Flags::NONE;
+        for flag in [Flags::OVERFLOW, Flags::UNDERFLOW] {
+            if flag.to_x87_status() as u16 & unmasked != 0 {
+                flags |= flag;
+            }
+        }
+        flags
+    }
+
     /// Push a value, taking a stack overflow if `ST(7)` is occupied.
     ///
     /// The register that becomes the new `ST(0)` is the current `ST(7)`, so
@@ -771,7 +818,7 @@ impl Exec<'_> {
         match f.insn.dst {
             Arg::Sti => self.state.x87.set(Self::sti(f), value),
             Arg::Mf32 => {
-                let (bits, fl) = f80::to_binary::<B32>(value, env);
+                let (bits, fl) = trapped::to_binary::<B32>(value, env, self.x87_trapped());
                 let (back, _) = f80::from_binary::<B32>(bits, env);
                 let (sr, off) = self.ea();
                 if !self.x87_store_rounded(sr, off, 4, fl, value, back)? {
@@ -780,7 +827,7 @@ impl Exec<'_> {
                 self.write_mem(sr, off, 4, bits)?;
             }
             Arg::Mf64 => {
-                let (bits, fl) = f80::to_binary::<B64>(value, env);
+                let (bits, fl) = trapped::to_binary::<B64>(value, env, self.x87_trapped());
                 let (back, _) = f80::from_binary::<B64>(bits, env);
                 let (sr, off) = self.ea();
                 if !self.x87_store_rounded(sr, off, 8, fl, value, back)? {
@@ -973,12 +1020,19 @@ impl Exec<'_> {
             return Ok(());
         }
         let pc = Precision::Extended;
+        let unmasked = self.x87_trapped();
         match op {
-            Op::FSIN => self.x87_finish_elementary(0, elementary::sin(a, pc, env), false),
-            Op::FCOS => self.x87_finish_elementary(0, elementary::cos(a, pc, env), false),
+            Op::FSIN => {
+                let r = elementary::trapped::sin(a, pc, env, unmasked);
+                self.x87_finish(0, r, false)
+            }
+            Op::FCOS => {
+                let r = elementary::trapped::cos(a, pc, env, unmasked);
+                self.x87_finish(0, r, false)
+            }
             Op::FPTAN => {
-                let t = elementary::tan(a, pc, env);
-                if self.state.x87.raise(t.flags) {
+                let t = elementary::trapped::tan(a, pc, env, unmasked);
+                if self.x87_raise_result(t.flags) {
                     return Ok(());
                 }
                 self.set_c1(t.rounded_up);
@@ -989,10 +1043,10 @@ impl Exec<'_> {
             }
             _ => {
                 // Both results are computed before either is written, so an
-                // unmasked exception from either leaves the operand in place.
-                let s = elementary::sin(a, pc, env);
-                let c = elementary::cos(a, pc, env);
-                if self.state.x87.raise(s.flags | c.flags) {
+                // unmasked exception found in the operand leaves it in place.
+                let s = elementary::trapped::sin(a, pc, env, unmasked);
+                let c = elementary::trapped::cos(a, pc, env, unmasked);
+                if self.x87_raise_result(s.flags | c.flags) {
                     return Ok(());
                 }
                 self.set_c1(c.rounded_up);
@@ -1017,12 +1071,13 @@ impl Exec<'_> {
             return Ok(());
         };
         let pc = Precision::Extended;
+        let unmasked = self.x87_trapped();
         let r = match op {
-            Op::FPATAN => elementary::atan2(y, x, pc, env),
-            Op::FYL2X => elementary::y_log2_x(y, x, pc, env),
-            _ => elementary::y_log2_1p_x(y, x, pc, env),
+            Op::FPATAN => elementary::trapped::atan2(y, x, pc, env, unmasked),
+            Op::FYL2X => elementary::trapped::y_log2_x(y, x, pc, env, unmasked),
+            _ => elementary::trapped::y_log2_1p_x(y, x, pc, env, unmasked),
         };
-        self.x87_finish_elementary(1, r, true)
+        self.x87_finish(1, r, true)
     }
 
     /// Set or clear `C1`.
@@ -1034,26 +1089,38 @@ impl Exec<'_> {
         }
     }
 
-    /// Complete an elementary function with one result.
-    fn x87_finish_elementary(&mut self, dest: u8, r: RoundedResult, pop: bool) -> Ex<()> {
-        if self.state.x87.raise(r.flags) {
+    /// Complete an operation whose result goes to a register.
+    ///
+    /// An unmasked exception of the *result* still delivers one before the
+    /// pending fault. For precision it is the rounded result (*Intel SDM*
+    /// volume 1 §8.5.6). For overflow and underflow it is the result rounded
+    /// with an unbounded exponent and then moved 24576 binades back into
+    /// range, with `C1` saying whether the rounding increased the magnitude
+    /// and `PE` set only if it was inexact (§8.5.4 and §8.5.5) — which is what
+    /// [`trapped`] computed, given the control word's masks. Any pop is
+    /// completed.
+    fn x87_finish(&mut self, dest: u8, r: RoundedResult, pop: bool) -> Ex<()> {
+        if self.x87_raise_result(r.flags) {
             return Ok(());
         }
         self.x87_write_rounded(dest, r, pop)
     }
 
-    /// An unmasked precision exception alone delivers the rounded result
-    /// before the pending fault (Intel SDM vol. 1 §8.5.6).
+    /// Record what computing a result raised, and report whether the
+    /// instruction stops there with nothing written.
     ///
     /// An unmasked exception that is found in the operands — invalid, zero
     /// divide, denormal — stops the instruction before there is a result, so
     /// nothing a result would have raised is recorded with it: no overflow,
     /// underflow or precision flag beside an unmasked denormal operand, and
     /// no denormal beside an unmasked zero divide, which outranks it (*Intel
-    /// SDM* volume 1 §8.5, the precedence list).
-    fn x87_finish(&mut self, dest: u8, r: RoundedResult, pop: bool) -> Ex<()> {
+    /// SDM* volume 1 §8.5, the precedence list). One that is of the result —
+    /// overflow, underflow, precision — is recorded and does not stop it.
+    fn x87_raise_result(&mut self, flags: Flags) -> bool {
+        /// The exceptions found in the operands.
+        const EARLY: u16 = sw::IE | sw::DE | sw::ZE;
         let unmasked = self.state.x87.unmasked();
-        let mut flags = r.flags;
+        let mut flags = flags;
         let mut keep = Flags::NONE;
         for early in [Flags::INVALID, Flags::DIV_BY_ZERO, Flags::DENORMAL] {
             // A zero divide is reported alone: the dividend being a
@@ -1070,10 +1137,7 @@ impl Exec<'_> {
                 }
             }
         }
-        if self.state.x87.raise(flags) && flags.to_x87_status() as u16 & unmasked != sw::PE {
-            return Ok(());
-        }
-        self.x87_write_rounded(dest, r, pop)
+        self.state.x87.raise(flags) && flags.to_x87_status() as u16 & unmasked & EARLY != 0
     }
 
     /// C1 belongs to this rounding decision, even if PE was already set.
@@ -1193,7 +1257,7 @@ impl Exec<'_> {
             }
             return Ok(());
         };
-        let mut r = Self::x87_binary(op, a, b, pc, env);
+        let mut r = Self::x87_binary(op, a, b, pc, env, self.x87_trapped());
         if memory_denormal
             && !r.flags.contains(Flags::INVALID)
             && !r.flags.contains(Flags::DIV_BY_ZERO)
@@ -1217,15 +1281,25 @@ impl Exec<'_> {
 
     /// Integer operands have already been widened exactly. Every form
     /// takes the same precision and reports the same rounding decision.
-    fn x87_binary(op: Op, a: F80, b: F80, pc: Precision, env: Env) -> RoundedResult {
+    ///
+    /// `unmasked` is [`Exec::x87_trapped`]: with overflow or underflow in it,
+    /// a result out of range comes back with its exponent adjusted.
+    fn x87_binary(
+        op: Op,
+        a: F80,
+        b: F80,
+        pc: Precision,
+        env: Env,
+        unmasked: Flags,
+    ) -> RoundedResult {
         let spec = pc.spec();
         match op {
-            Op::FADD | Op::FIADD => rounded::add_to(a, b, spec, env),
-            Op::FSUB | Op::FISUB => rounded::sub_to(a, b, spec, env),
-            Op::FSUBR | Op::FISUBR => rounded::sub_to(b, a, spec, env),
-            Op::FMUL | Op::FIMUL => rounded::mul_to(a, b, spec, env),
-            Op::FDIV | Op::FIDIV => rounded::div_to(a, b, spec, env),
-            _ => rounded::div_to(b, a, spec, env),
+            Op::FADD | Op::FIADD => trapped::add_to(a, b, spec, env, unmasked),
+            Op::FSUB | Op::FISUB => trapped::sub_to(a, b, spec, env, unmasked),
+            Op::FSUBR | Op::FISUBR => trapped::sub_to(b, a, spec, env, unmasked),
+            Op::FMUL | Op::FIMUL => trapped::mul_to(a, b, spec, env, unmasked),
+            Op::FDIV | Op::FIDIV => trapped::div_to(a, b, spec, env, unmasked),
+            _ => trapped::div_to(b, a, spec, env, unmasked),
         }
     }
 
@@ -1246,7 +1320,8 @@ impl Exec<'_> {
             }
             return Ok(());
         };
-        self.x87_finish(0, Self::x87_binary(op, a, b, pc, env), false)
+        let r = Self::x87_binary(op, a, b, pc, env, self.x87_trapped());
+        self.x87_finish(0, r, false)
     }
 
     /// A one-operand operation on `ST(0)`.
@@ -1306,7 +1381,7 @@ impl Exec<'_> {
         } else {
             by
         };
-        let mut r = rounded::scale(a, by, env);
+        let mut r = trapped::scale(a, by, env, self.x87_trapped());
         // Truncation loses the operand exception for a denormal (including
         // a pseudo-denormal). As with other arithmetic, NaNs suppress DE.
         if b.exp_field() == 0
@@ -1372,7 +1447,7 @@ impl Exec<'_> {
             }
             return Ok(());
         };
-        let r = f80::remainder(a, b, ieee, env);
+        let mut r = f80::remainder(a, b, ieee, env);
         if self.state.x87.raise(r.flags) {
             return Ok(());
         }
@@ -1383,6 +1458,15 @@ impl Exec<'_> {
             self.state.x87.set(0, r.value);
             return Ok(());
         }
+        // A remainder is exact, so it is never a masked underflow; but a
+        // denormal one is tiny, which is all an unmasked underflow asks.
+        // It is delivered with its exponent adjusted like any other, the
+        // condition codes with it (observed on an AMD Zen 5 part: `FPREM` of
+        // `0000:23172DEC1D71EE2C` by a larger divisor leaves
+        // `5FFF:8C5CB7B075C7B8B0` and sets `UE`).
+        let tiny = trapped::exact(r.value, env, self.x87_trapped());
+        self.state.x87.raise(tiny.flags);
+        r.value = tiny.value;
         // The quotient's low three bits land in three condition codes that are
         // not adjacent and are not in order: `Q0` in `C1`, `Q1` in `C3` and
         // `Q2` in `C0` (*Intel SDM* volume 2, `FPREM`). `C2` says the

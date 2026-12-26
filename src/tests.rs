@@ -9866,6 +9866,378 @@ mod fp {
         assert_eq!(x.raw(0), F80::new(0x7fff, 1 << 63));
     }
 
+    // -- An unmasked overflow or underflow (*Intel SDM* volume 1 §8.5.4 and
+    // -- §8.5.5). The values are the exact results, rounded by hand with an
+    // -- unbounded exponent; a processor agrees (`tests/x86_native_diff.rs`).
+
+    /// The control word for a precision, with `unmask` cleared from its
+    /// masks and `rc` in its rounding field.
+    fn control(bits: u32, rc: u16, unmask: u16) -> u16 {
+        let pc = match bits {
+            24 => 0,
+            53 => 2,
+            _ => 3,
+        };
+        (cw::RESET & !cw::PC & !unmask) | (pc << cw::PC_SHIFT) | (rc << cw::RC_SHIFT)
+    }
+
+    /// Run `op` with `a` in `ST(0)` and `b` in `ST(1)` under `control`.
+    fn two_operands(control: u16, a: F80, b: F80, op: &[u8]) -> crate::fpu::X87 {
+        let pc = x87pc();
+        write80(&pc, fpat::DATA + 0x10, b);
+        write80(&pc, fpat::DATA + 0x20, a);
+        let mut code = prologue(&pc, control);
+        for at in [0x10, 0x20] {
+            code.push(0xdb); // fld tword
+            code.extend_from_slice(&disp32(5, fpat::DATA + at));
+        }
+        code.extend_from_slice(op);
+        code.push(0xf4);
+        run(&pc, &code);
+        pc.cpu.x87()
+    }
+
+    const MAX: F80 = F80::MAX_FINITE;
+    const ONE: F80 = F80::new(0x3fff, 1 << 63);
+    const TWO: F80 = F80::new(0x4000, 1 << 63);
+    const THREE: F80 = F80::new(0x4000, 0xc000_0000_0000_0000);
+    /// The smallest normal number, 2^-16382.
+    const MIN: F80 = F80::new(1, 1 << 63);
+    /// `fmul st(0), st(1)`, `fdiv st(0), st(1)`, `fadd st(0), st(1)`.
+    const FMUL: [u8; 2] = [0xd8, 0xc9];
+    const FDIV: [u8; 2] = [0xd8, 0xf1];
+    const FADD: [u8; 2] = [0xd8, 0xc1];
+    /// Nearest, toward zero, and up, as the `RC` field spells them.
+    const NEAR: u16 = 0;
+    const CHOP: u16 = 3;
+    const UP: u16 = 2;
+
+    /// One arithmetic case: the precision, `RC`, `ST(0)`, `ST(1)`, the
+    /// instruction, the result's two fields, whether it is inexact, and `C1`.
+    type Adjusted = (u32, u16, F80, F80, [u8; 2], (u16, u64), bool, bool);
+
+    #[test]
+    fn an_unmasked_overflow_delivers_the_result_with_its_exponent_lowered() {
+        let top = F80::new(0x7ffe, 1 << 63);
+        let x = F80::new(0x3ffd, 0x9999_9999_9999_999a);
+        #[rustfmt::skip]
+        let table: &[Adjusted] = &[
+            // 2^16383 * 2 = 2^16384, exactly: 16384 - 24576 is -8192.
+            (64, NEAR, top, TWO, FMUL, (0x1fff, 1 << 63), false, false),
+            (53, NEAR, top, TWO, FMUL, (0x1fff, 1 << 63), false, false),
+            (24, CHOP, top, TWO, FMUL, (0x1fff, 1 << 63), false, false),
+            // The largest number rounds up out of range once the precision
+            // control drops its low bits.
+            (53, NEAR, MAX, ONE, FMUL, (0x1fff, 1 << 63), true, true),
+            (24, NEAR, MAX, ONE, FMUL, (0x1fff, 1 << 63), true, true),
+            (24, UP, MAX, ONE, FMUL, (0x1fff, 1 << 63), true, true),
+            // max + max: every bit kept at 64, rounded at 53 and 24.
+            (64, NEAR, MAX, MAX, FADD, (0x1fff, u64::MAX), false, false),
+            (53, NEAR, MAX, MAX, FADD, (0x2000, 1 << 63), true, true),
+            (53, CHOP, MAX, MAX, FADD, (0x1fff, 0xffff_ffff_ffff_f800), true, false),
+            (24, CHOP, MAX, MAX, FADD, (0x1fff, 0xffff_ff00_0000_0000), true, false),
+            // max / 0.3.
+            (64, NEAR, MAX, x, FDIV, (0x2000, 0xd555_5555_5555_5554), true, true),
+            (64, CHOP, MAX, x, FDIV, (0x2000, 0xd555_5555_5555_5553), true, false),
+            (53, NEAR, MAX, x, FDIV, (0x2000, 0xd555_5555_5555_5800), true, true),
+            (24, NEAR, MAX, x, FDIV, (0x2000, 0xd555_5500_0000_0000), true, false),
+            (24, UP, MAX, x, FDIV, (0x2000, 0xd555_5600_0000_0000), true, true),
+        ];
+        for &(bits, rc, a, b, op, (sign_exp, sig), inexact, c1) in table {
+            let want = F80::new(sign_exp, sig);
+            let what = alloc::format!("PC={bits} RC={rc} {a:x?} {b:x?} {op:02x?}");
+            let x = two_operands(control(bits, rc, cw::OM), a, b, &op);
+            assert_eq!(x.raw(0), want, "{what}");
+            let flags = sw::OE | if inexact { sw::PE } else { 0 };
+            assert_eq!(x.status & sw::EXCEPTIONS, flags, "{what}");
+            assert_eq!(x.status & sw::C1 != 0, c1, "{what}");
+            assert_eq!(
+                x.status & (sw::ES | sw::B),
+                sw::ES | sw::B,
+                "{what}: pending"
+            );
+            assert_eq!(x.raw(1), b, "{what}: the other operand");
+            // With the precision exception unmasked beside it, the same.
+            let both = two_operands(control(bits, rc, cw::OM | cw::PM), a, b, &op);
+            assert_eq!((both.raw(0), both.status), (x.raw(0), x.status), "{what}");
+        }
+        // Masked, the same operands give the infinity; and at 64 bits the
+        // product that only a shorter precision rounds up is in range.
+        let x = two_operands(control(53, NEAR, 0), MAX, ONE, &FMUL);
+        assert_eq!(x.raw(0), F80::INFINITY);
+        assert_eq!(x.status & (sw::EXCEPTIONS | sw::ES), sw::OE | sw::PE);
+        let x = two_operands(control(64, NEAR, cw::OM), MAX, ONE, &FMUL);
+        assert_eq!(x.raw(0), MAX);
+        assert_eq!(x.status & (sw::EXCEPTIONS | sw::ES), 0);
+        // Underflow unmasked is no help to an overflow.
+        let x = two_operands(control(64, NEAR, cw::UM), MAX, MAX, &FADD);
+        assert_eq!(x.raw(0), F80::INFINITY);
+    }
+
+    #[test]
+    fn an_unmasked_underflow_delivers_the_result_with_its_exponent_raised() {
+        let a = F80::new(1, 0xc000_0000_0000_0001);
+        let b = F80::new(0x3ffd, 0xaaaa_aaaa_aaaa_aaab);
+        let neg = F80::new(0x8001, 1 << 63);
+        #[rustfmt::skip]
+        let table: &[Adjusted] = &[
+            // 2^-16382 / 3: -16384 + 24576 is 8192.
+            (64, NEAR, MIN, THREE, FDIV, (0x5fff, 0xaaaa_aaaa_aaaa_aaab), true, true),
+            (64, CHOP, MIN, THREE, FDIV, (0x5fff, 0xaaaa_aaaa_aaaa_aaaa), true, false),
+            (53, NEAR, MIN, THREE, FDIV, (0x5fff, 0xaaaa_aaaa_aaaa_a800), true, false),
+            (53, UP, MIN, THREE, FDIV, (0x5fff, 0xaaaa_aaaa_aaaa_b000), true, true),
+            (24, NEAR, MIN, THREE, FDIV, (0x5fff, 0xaaaa_ab00_0000_0000), true, true),
+            (24, CHOP, MIN, THREE, FDIV, (0x5fff, 0xaaaa_aa00_0000_0000), true, false),
+            // Negative: up is toward zero, so nothing grows.
+            (64, UP, neg, THREE, FDIV, (0xdfff, 0xaaaa_aaaa_aaaa_aaaa), true, false),
+            // A product just under 2^-16383.
+            (64, NEAR, a, b, FMUL, (0x6000, 0x8000_0000_0000_0001), true, true),
+            (53, NEAR, a, b, FMUL, (0x6000, 1 << 63), true, false),
+            (53, UP, a, b, FMUL, (0x6000, 0x8000_0000_0000_0800), true, true),
+            (24, UP, a, b, FMUL, (0x6000, 0x8000_0100_0000_0000), true, true),
+        ];
+        for &(bits, rc, a, b, op, (sign_exp, sig), inexact, c1) in table {
+            assert!(inexact);
+            let want = F80::new(sign_exp, sig);
+            let what = alloc::format!("PC={bits} RC={rc} {a:x?} {b:x?} {op:02x?}");
+            let x = two_operands(control(bits, rc, cw::UM), a, b, &op);
+            assert_eq!(x.raw(0), want, "{what}");
+            assert_eq!(x.status & sw::EXCEPTIONS, sw::UE | sw::PE, "{what}");
+            assert_eq!(x.status & sw::C1 != 0, c1, "{what}");
+            assert_eq!(
+                x.status & (sw::ES | sw::B),
+                sw::ES | sw::B,
+                "{what}: pending"
+            );
+        }
+        // Masked, the quotient is a denormal.
+        let x = two_operands(control(64, NEAR, 0), MIN, THREE, &FDIV);
+        assert_eq!(x.raw(0), F80::new(0, 0x2aaa_aaaa_aaaa_aaab));
+        assert_eq!(x.status & (sw::EXCEPTIONS | sw::ES), sw::UE | sw::PE);
+    }
+
+    #[test]
+    fn an_unmasked_underflow_needs_only_a_tiny_result_not_an_inexact_one() {
+        // The two smallest denormals add up exactly. Masked that is no
+        // underflow; unmasked it is, and the sum arrives normalised — the
+        // same at every precision, where the masked sum at 53 or 24 bits is
+        // rounded away on the coarser grid.
+        let den = F80::new(0, 1);
+        for bits in [64, 53, 24] {
+            let x = two_operands(control(bits, NEAR, cw::UM), den, den, &FADD);
+            assert_eq!(x.raw(0), F80::new(0x5fc3, 1 << 63), "PC={bits}");
+            assert_eq!(x.status & sw::EXCEPTIONS, sw::DE | sw::UE, "PC={bits}");
+            assert_eq!(x.status & (sw::ES | sw::C1), sw::ES, "PC={bits}");
+        }
+        let x = two_operands(control(64, NEAR, 0), den, den, &FADD);
+        assert_eq!(x.raw(0), F80::new(0, 2));
+        assert_eq!(x.status & (sw::EXCEPTIONS | sw::ES), sw::DE);
+        let x = two_operands(control(53, NEAR, 0), den, den, &FADD);
+        assert_eq!(x.raw(0), F80::ZERO);
+        assert_eq!(x.status & sw::EXCEPTIONS, sw::DE | sw::UE | sw::PE);
+        // An unmasked denormal operand comes first and stops it all.
+        let x = two_operands(control(64, NEAR, cw::UM | cw::DM), den, den, &FADD);
+        assert_eq!(x.raw(0), den);
+        assert_eq!(x.status & sw::EXCEPTIONS, sw::DE);
+    }
+
+    #[test]
+    fn an_unmasked_overflow_completes_the_pop_and_takes_any_operand_shape() {
+        // `DE C1`, FADDP ST(1), ST(0): the sum is in the register that is
+        // on top once the pop is done.
+        let x = two_operands(control(64, NEAR, cw::OM), MAX, MAX, &[0xde, 0xc1]);
+        assert_eq!(x.top(), 7, "popped");
+        assert_eq!(x.raw(0), F80::new(0x1fff, u64::MAX));
+        assert_eq!(x.tag_at(6), Tag::Empty);
+        assert_eq!(x.status & (sw::EXCEPTIONS | sw::ES), sw::OE | sw::ES);
+        // `DC C9`, FMUL ST(1), ST(0): the destination is the other one.
+        let x = two_operands(control(53, NEAR, cw::OM), ONE, MAX, &[0xdc, 0xc9]);
+        assert_eq!(x.raw(1), F80::new(0x1fff, 1 << 63));
+        assert_eq!(x.raw(0), ONE);
+        assert_eq!(
+            x.status & (sw::EXCEPTIONS | sw::C1),
+            sw::OE | sw::PE | sw::C1
+        );
+        // A memory *source* leaves the destination a register: `FDIV m64`
+        // of 3.0 under 2^-16382, and `FIMUL m16` of 2 over 2^16383.
+        let pc = x87pc();
+        write80(&pc, fpat::DATA + 0x20, MIN);
+        write64(&pc, fpat::DATA, 3.0f64.to_bits());
+        let mut code = prologue(&pc, control(64, NEAR, cw::UM));
+        code.push(0xdb);
+        code.extend_from_slice(&disp32(5, fpat::DATA + 0x20));
+        code.push(0xdc); // fdiv qword
+        code.extend_from_slice(&disp32(6, fpat::DATA));
+        code.push(0xf4);
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.raw(0), F80::new(0x5fff, 0xaaaa_aaaa_aaaa_aaab));
+        assert_eq!(
+            x.status & (sw::EXCEPTIONS | sw::C1),
+            sw::UE | sw::PE | sw::C1
+        );
+        let pc = x87pc();
+        write80(&pc, fpat::DATA + 0x20, F80::new(0x7ffe, 1 << 63));
+        write64(&pc, fpat::DATA, 2);
+        let mut code = prologue(&pc, control(64, NEAR, cw::OM));
+        code.push(0xdb);
+        code.extend_from_slice(&disp32(5, fpat::DATA + 0x20));
+        code.push(0xde); // fimul word
+        code.extend_from_slice(&disp32(1, fpat::DATA));
+        code.push(0xf4);
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.raw(0), F80::new(0x1fff, 1 << 63));
+        assert_eq!(x.status & (sw::EXCEPTIONS | sw::ES), sw::OE | sw::ES);
+    }
+
+    #[test]
+    fn an_unmasked_overflow_or_underflow_leaves_a_memory_destination_alone() {
+        // (the value, the store's opcode and /digit, the exception)
+        let cases: &[(F80, u8, u8, u16)] = &[
+            // 2^128 and 2^1024: too large for the format stored to.
+            (F80::new(0x3fff + 128, 1 << 63), 0xd9, 3, sw::OE),
+            (F80::new(0x3fff + 128, 1 << 63), 0xd9, 2, sw::OE),
+            (F80::new(0x3fff + 1024, 1 << 63), 0xdd, 3, sw::OE),
+            // Too small, and inexact with it.
+            (F80::new(0x3fff - 140, u64::MAX), 0xd9, 3, sw::UE),
+            (F80::new(0x3fff - 1060, u64::MAX), 0xdd, 3, sw::UE),
+            // 2^-149 and 2^-1074 are subnormals of the format exactly:
+            // tiny, which unmasked is enough.
+            (F80::new(0x3fff - 149, 1 << 63), 0xd9, 3, sw::UE),
+            (F80::new(0x3fff - 1074, 1 << 63), 0xdd, 2, sw::UE),
+        ];
+        for &(value, opcode, digit, flag) in cases {
+            let what = alloc::format!("{value:x?} {opcode:02x} /{digit}");
+            let store = |control: u16| {
+                let pc = x87pc();
+                write80(&pc, fpat::DATA + 0x20, value);
+                write64(&pc, fpat::OUT, 0x1234_5678_9abc_def0);
+                let mut code = prologue(&pc, control);
+                code.push(0xdb);
+                code.extend_from_slice(&disp32(5, fpat::DATA + 0x20));
+                code.push(opcode);
+                code.extend_from_slice(&disp32(digit, fpat::OUT));
+                code.push(0xf4);
+                run(&pc, &code);
+                (read64(&pc, fpat::OUT), pc.cpu.x87())
+            };
+            let (out, x) = store(control(64, NEAR, cw::OM | cw::UM));
+            assert_eq!(out, 0x1234_5678_9abc_def0, "{what}: not stored");
+            assert_eq!(x.top(), 7, "{what}: not popped");
+            assert_eq!(x.raw(0), value, "{what}");
+            assert_eq!(x.status & sw::EXCEPTIONS, flag, "{what}: and not inexact");
+            assert_eq!(x.status & (sw::ES | sw::B), sw::ES | sw::B, "{what}");
+            // Masked, the store goes ahead.
+            let (out, x) = store(control(64, NEAR, 0));
+            assert_ne!(out, 0x1234_5678_9abc_def0, "{what}: stored");
+            assert_eq!(x.status & sw::ES, 0, "{what}");
+            assert_eq!(x.top(), if digit == 3 { 0 } else { 7 }, "{what}");
+        }
+        // The exact subnormal, masked: stored, and no exception at all.
+        let pc = x87pc();
+        write80(&pc, fpat::DATA + 0x20, F80::new(0x3fff - 149, 1 << 63));
+        let mut code = prologue(&pc, cw::RESET);
+        code.push(0xdb);
+        code.extend_from_slice(&disp32(5, fpat::DATA + 0x20));
+        code.push(0xd9);
+        code.extend_from_slice(&disp32(3, fpat::OUT));
+        code.push(0xf4);
+        run(&pc, &code);
+        assert_eq!(read64(&pc, fpat::OUT) & 0xffff_ffff, 1);
+        assert_eq!(pc.cpu.x87().status & sw::EXCEPTIONS, 0);
+    }
+
+    #[test]
+    fn fscale_adjusts_once_and_past_that_gives_the_infinity_or_the_zero() {
+        const FSCALE: [u8; 2] = [0xd9, 0xfd];
+        let x = F80::new(0xbfff, 0xc90f_daa2_2168_c235);
+        let by = |n: i16| {
+            let pc = x87pc();
+            write64(&pc, fpat::DATA, u64::from(n as u16));
+            let mut code = prologue(&pc, cw::RESET);
+            code.push(0xdf); // fild word
+            code.extend_from_slice(&disp32(0, fpat::DATA));
+            store_and_read(&pc, code)
+        };
+        let unmasked = control(64, NEAR, cw::OM | cw::UM);
+        // In reach of one adjustment: the significand untouched, exact.
+        let r = two_operands(unmasked, x, by(16384), &FSCALE);
+        assert_eq!(r.raw(0), F80::new(0xbfff + 16384 - 24576, x.sig));
+        assert_eq!(
+            r.status & (sw::EXCEPTIONS | sw::ES | sw::C1),
+            sw::OE | sw::ES
+        );
+        let r = two_operands(unmasked, x, by(-16383), &FSCALE);
+        assert_eq!(r.raw(0), F80::new(0xbfff - 16383 + 24576, x.sig));
+        assert_eq!(
+            r.status & (sw::EXCEPTIONS | sw::ES | sw::C1),
+            sw::UE | sw::ES
+        );
+        // A denormal scaled by nothing is tiny: normalised and moved up.
+        let r = two_operands(unmasked, F80::new(0, 3), F80::ZERO, &FSCALE);
+        assert_eq!(r.raw(0), F80::new(0x5fc3, 0xc000_0000_0000_0000));
+        assert_eq!(r.status & sw::EXCEPTIONS, sw::DE | sw::UE);
+        // Out of reach — "massive" overflow and underflow: the infinity or
+        // the zero, of the result's sign, in every rounding direction, and
+        // reported as inexact and (the infinity) rounded up. Observed on an
+        // AMD Zen 5 part; the manual names only the value.
+        for rc in [NEAR, CHOP, UP, 1] {
+            let unmasked = control(64, rc, cw::OM | cw::UM);
+            let r = two_operands(unmasked, x, MAX, &FSCALE);
+            assert_eq!(r.raw(0), F80::new(0xffff, 1 << 63), "RC={rc}");
+            assert_eq!(
+                r.status & (sw::EXCEPTIONS | sw::ES | sw::C1),
+                sw::OE | sw::PE | sw::ES | sw::C1,
+                "RC={rc}"
+            );
+            let r = two_operands(unmasked, x, F80::new(0xfffe, u64::MAX), &FSCALE);
+            assert_eq!(r.raw(0), F80::new(0x8000, 0), "RC={rc}");
+            assert_eq!(
+                r.status & (sw::EXCEPTIONS | sw::ES | sw::C1),
+                sw::UE | sw::PE | sw::ES,
+                "RC={rc}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_denormal_remainder_is_an_unmasked_underflow_and_a_square_root_never_is() {
+        // `FPREM` is exact, so masked it never underflows. Its result here
+        // is the dividend, a denormal: tiny, which unmasked is enough
+        // (observed on an AMD Zen 5 part).
+        let a = F80::new(0, 0x2317_2dec_1d71_ee2c);
+        let b = F80::new(0x4012, 0xfa4b_e000_0000_0000);
+        for op in [[0xd9, 0xf8], [0xd9, 0xf5]] {
+            let x = two_operands(control(64, NEAR, cw::UM), a, b, &op);
+            assert_eq!(
+                x.raw(0),
+                F80::new(0x5fff, 0x8c5c_b7b0_75c7_b8b0),
+                "{op:02x?}"
+            );
+            assert_eq!(x.status & sw::EXCEPTIONS, sw::DE | sw::UE, "{op:02x?}");
+            assert_eq!(x.status & (sw::ES | sw::CONDITION), sw::ES, "{op:02x?}");
+            let x = two_operands(control(64, NEAR, 0), a, b, &op);
+            assert_eq!(x.raw(0), a, "{op:02x?}");
+            assert_eq!(x.status & (sw::EXCEPTIONS | sw::ES), sw::DE, "{op:02x?}");
+        }
+        // The square root of the smallest denormal is 2^-8222.5: halving
+        // the exponent keeps every root far inside the range.
+        for bits in [64, 53, 24] {
+            let masked = two_operands(control(bits, NEAR, 0), F80::new(0, 1), ONE, &[0xd9, 0xfa]);
+            let x = two_operands(
+                control(bits, NEAR, cw::OM | cw::UM),
+                F80::new(0, 1),
+                ONE,
+                &[0xd9, 0xfa],
+            );
+            assert_eq!(x.raw(0), masked.raw(0));
+            assert_eq!(x.raw(0).exp_field(), 0x3fff - 8223);
+            assert_eq!(x.status & sw::EXCEPTIONS, sw::DE | sw::PE);
+            assert_eq!(x.status & sw::ES, 0);
+        }
+    }
+
     #[test]
     fn fchs_and_fabs_move_the_sign_of_an_unsupported_encoding_and_nothing_else() {
         // An unnormal: a biased exponent and no integer bit.
@@ -10115,15 +10487,137 @@ mod fp {
     }
 
     #[test]
-    fn an_unmasked_precision_exception_leaves_the_operand_in_place() {
-        let pc = x87pc();
-        let mut code = prologue(&pc, cw::RESET & !cw::PM);
-        code.extend_from_slice(&[0xd9, 0xe8, 0xd9, 0xfe, 0xf4]); // fld1 ; fsin
-        run(&pc, &code);
-        let x = pc.cpu.x87();
-        assert_eq!(x.raw(0), F80::new(0x3fff, 1 << 63), "still 1.0");
+    fn an_unmasked_precision_exception_still_delivers_a_transcendental() {
+        // The precision exception is of the result, so there is one: the
+        // same sine as with it masked, and the fault pending behind it. A
+        // processor does the same (an AMD Zen 5 part, every transcendental,
+        // pops and pushes included).
+        let sine = |control: u16| {
+            let pc = x87pc();
+            let mut code = prologue(&pc, control);
+            code.extend_from_slice(&[0xd9, 0xe8, 0xd9, 0xfe, 0xf4]); // fld1 ; fsin
+            run(&pc, &code);
+            pc.cpu.x87()
+        };
+        let masked = sine(cw::RESET);
+        let x = sine(cw::RESET & !cw::PM);
+        assert_eq!(x.raw(0), masked.raw(0));
+        assert_eq!(x.raw(0).exp_field(), 0x3ffe, "sin 1 = 0.84");
         assert_ne!(x.status & sw::PE, 0);
         assert_ne!(x.status & sw::ES, 0, "pending for the next instruction");
+        assert_eq!(masked.status & sw::ES, 0);
+        // `FPTAN` pushes its 1.0 and `FYL2X` pops, as they would masked.
+        let pc = x87pc();
+        let mut code = prologue(&pc, cw::RESET & !cw::PM);
+        code.extend_from_slice(&[0xd9, 0xe8, 0xd9, 0xf2, 0xf4]); // fld1 ; fptan
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.top(), 6, "pushed");
+        assert_eq!(x.raw(0), ONE);
+        assert_eq!(x.raw(1).exp_field(), 0x3fff, "tan 1 = 1.56");
+        assert_eq!(x.status & (sw::PE | sw::ES), sw::PE | sw::ES);
+        let pc = x87pc();
+        let mut code = prologue(&pc, cw::RESET & !cw::PM);
+        // fld1 ; fldpi ; fyl2x  ->  log2(pi)
+        code.extend_from_slice(&[0xd9, 0xe8, 0xd9, 0xeb, 0xd9, 0xf1, 0xf4]);
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.top(), 7, "popped");
+        assert_eq!(x.raw(0).exp_field(), 0x3fff, "log2(pi) = 1.65");
+        assert_eq!(x.status & (sw::PE | sw::ES), sw::PE | sw::ES);
+        // An unmasked exception found in the operand still stops it: the
+        // sine of a denormal with `DM` clear.
+        let den = F80::new(0, 0x096f_d44e_8f13_e902);
+        let x = two_operands(cw::RESET & !cw::DM, den, ONE, &[0xd9, 0xfe]);
+        assert_eq!(x.raw(0), den);
+        assert_eq!(x.status & sw::EXCEPTIONS, sw::DE);
+    }
+
+    #[test]
+    fn a_transcendental_out_of_range_is_adjusted_like_the_arithmetic() {
+        // sin x and tan x of a denormal are x less a little and x plus a
+        // little: tiny. With underflow unmasked the result is x normalised,
+        // 24576 binades up, and which side of it is the rounding's to say.
+        let den = F80::new(0, 0x096f_d44e_8f13_e902);
+        let up = F80::new(0x5ffd, 0x96fd_44e8_f13e_9020);
+        let below = F80::new(0x5ffd, 0x96fd_44e8_f13e_901f);
+        let all = sw::DE | sw::UE | sw::PE;
+        let x = two_operands(control(64, UP, cw::UM), den, ONE, &[0xd9, 0xfe]);
+        assert_eq!(x.raw(0), up, "FSIN, rounded up to x");
+        assert_eq!(
+            x.status & (sw::EXCEPTIONS | sw::C1 | sw::ES),
+            all | sw::C1 | sw::ES
+        );
+        let x = two_operands(control(64, CHOP, cw::UM), den, ONE, &[0xd9, 0xfe]);
+        assert_eq!(x.raw(0), below, "FSIN, toward zero");
+        assert_eq!(x.status & (sw::EXCEPTIONS | sw::C1), all);
+        // Precision control does not reach a transcendental.
+        let x = two_operands(control(24, CHOP, cw::UM), den, ONE, &[0xd9, 0xfe]);
+        assert_eq!(x.raw(0), below);
+        let x = two_operands(control(64, CHOP, cw::UM), den, ONE, &[0xd9, 0xf2]);
+        assert_eq!(x.top(), 5, "FPTAN pushed");
+        assert_eq!(x.raw(0), ONE);
+        assert_eq!(x.raw(1), up, "tan x, toward zero, is x");
+        assert_eq!(x.status & (sw::EXCEPTIONS | sw::C1), all);
+        // Masked, the sine is a denormal like its operand.
+        let x = two_operands(control(64, CHOP, 0), den, ONE, &[0xd9, 0xfe]);
+        assert_eq!(x.raw(0), F80::new(0, 0x096f_d44e_8f13_e901));
+        assert_eq!(x.status & (sw::EXCEPTIONS | sw::ES), all);
+        // Tiny is judged after rounding: the sine of the smallest normal
+        // number rounds, to nearest, back up to it — in range, and no
+        // underflow at all.
+        let x = two_operands(control(64, NEAR, cw::UM), MIN, ONE, &[0xd9, 0xfe]);
+        assert_eq!(x.raw(0), MIN);
+        assert_eq!(
+            x.status & (sw::EXCEPTIONS | sw::C1 | sw::ES),
+            sw::PE | sw::C1
+        );
+        // 2^x - 1 of -2^-16382 is x ln 2 (`F2XM1`; a processor leaves the
+        // same bits).
+        let x = two_operands(
+            control(64, NEAR, cw::UM),
+            F80::new(0x8001, 1 << 63),
+            ONE,
+            &[0xd9, 0xf0],
+        );
+        assert_eq!(x.raw(0), F80::new(0xe000, 0xb172_17f7_d1cf_79ac));
+        assert_eq!(
+            x.status & (sw::EXCEPTIONS | sw::C1),
+            sw::UE | sw::PE | sw::C1
+        );
+        // `FPATAN` of a tiny quotient is the quotient, and the pop is made
+        // (the same bits again on a processor).
+        let y = F80::new(3, 0xae3c_cd5b_6e33_0d43);
+        let by = F80::new(0x4009, 0xd0ee_f61e_d42e_a8b0);
+        let x = two_operands(control(64, NEAR, cw::UM), by, y, &[0xd9, 0xf3]);
+        assert_eq!(x.top(), 7, "popped");
+        assert_eq!(x.raw(0), F80::new(0x5ff8, 0xd57c_f39e_f709_7815));
+        assert_eq!(
+            x.status & (sw::EXCEPTIONS | sw::C1 | sw::ES),
+            sw::UE | sw::PE | sw::ES
+        );
+        // `FYL2X` leaves the range at the top: 2^16383 * log2(4) is 2^16384,
+        // exactly.
+        let four = F80::new(0x4001, 1 << 63);
+        let x = two_operands(
+            control(64, NEAR, cw::OM),
+            four,
+            F80::new(0x7ffe, 1 << 63),
+            &[0xd9, 0xf1],
+        );
+        assert_eq!(x.top(), 7, "popped");
+        assert_eq!(x.raw(0), F80::new(0x1fff, 1 << 63));
+        assert_eq!(
+            x.status & (sw::EXCEPTIONS | sw::C1 | sw::ES),
+            sw::OE | sw::ES
+        );
+        let x = two_operands(
+            control(64, NEAR, 0),
+            four,
+            F80::new(0x7ffe, 1 << 63),
+            &[0xd9, 0xf1],
+        );
+        assert_eq!(x.raw(0), F80::INFINITY);
     }
 
     /// Ten packed-decimal bytes at `addr`.

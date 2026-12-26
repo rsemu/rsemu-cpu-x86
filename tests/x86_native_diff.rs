@@ -53,11 +53,16 @@
 //! memory. Not the x87 instruction and operand pointers: recent parts
 //! record them only for an instruction that raised an unmasked exception.
 //!
-//! Three more things are left out, each where it is decided
+//! Two more things are left out, each where it is decided
 //! ([`difference`], [`undefined_flags`]): memory after an `ENTER` that
-//! faults, which a processor has torn and the core has not; the x87 result
-//! of an unmasked overflow or underflow, which the core does not deliver;
-//! and the value of a partial remainder.
+//! faults, which a processor has torn and the core has not; and the value
+//! of a partial remainder.
+//!
+//! An x87 exception that is unmasked is compared like anything else: the
+//! state is read back with `FXSAVE`, which does not take the pending fault,
+//! so what an unmasked overflow or underflow left in the register — the
+//! result with its exponent moved by 24576 — is held to the processor's.
+//! The run says how many cases got there.
 //!
 //! Every engine the build has is run on each case, so the lifter is held to
 //! the same answer as the interpreter.
@@ -702,7 +707,7 @@ fn pointer(rng: &mut Rng) -> u64 {
 /// An x87 register's ten bytes.
 fn extended(rng: &mut Rng) -> [u8; 10] {
     let sign = (rng.next() & 1) << 15;
-    let (exponent, significand) = match rng.below(16) {
+    let (exponent, significand) = match rng.below(20) {
         0 => (0, 0),
         1 => (0x7fff, 0x8000_0000_0000_0000),
         2 => (0x7fff, 0xc000_0000_0000_0000 | rng.next()),
@@ -719,6 +724,30 @@ fn extended(rng: &mut Rng) -> [u8; 10] {
             (0x3fff + 63 - u64::from(shift), n << shift)
         }
         11 => (0x3fff, 0x8000_0000_0000_0000),
+        // Either end of the range, where two operands leave it.
+        16 => (1 + rng.below(70), rng.next() | (1 << 63)),
+        17 => (0x7ffe - rng.below(70), rng.next() | (1 << 63)),
+        // The ends of the two formats a store narrows to, with few enough
+        // significant bits that a subnormal there is often exact.
+        18 | 19 => {
+            let (bias, digits) = if rng.chance(50) {
+                (127, 24)
+            } else {
+                (1023, 53)
+            };
+            let exponent = if rng.chance(70) {
+                0x3fff - bias - rng.below(digits + 3) + 2
+            } else {
+                0x3fff + bias + rng.below(3) - 1
+            };
+            let kept = match rng.below(3) {
+                0 => 1,
+                1 => 1 + rng.below(digits),
+                _ => 64,
+            };
+            let significand = (rng.next() | (1 << 63)) & (u64::MAX << (64 - kept));
+            (exponent, significand)
+        }
         12 => (0x3fff + rng.below(80), rng.next() | (1 << 63)),
         _ => (0x3fff - 40 + rng.below(80), rng.next() | (1 << 63)),
     };
@@ -1204,29 +1233,14 @@ fn difference(
             word(&native.fx, 0)
         );
     }
-    // Two things the core does not reproduce, and which are left out of the
-    // comparison rather than counted against it.
-    //
-    // An overflow or underflow that is unmasked: the processor delivers the
-    // result with its exponent moved by 24576 into range (*Intel SDM*
-    // volume 1 §8.5.4 and §8.5.5), which needs the unrounded result that
-    // only the arithmetic kernel has; the core leaves the destination
-    // alone.
-    //
-    // A partial remainder: with `C2` set, how far `FPREM` got is the
-    // implementation's own business, and the two do not stop at the same
-    // place.
-    let trapped = word(&native.fx, 2) & 0x18 & !word(&input.fx, 0) != 0;
+    // One thing the core does not reproduce, and which is left out of the
+    // comparison rather than counted against it: a partial remainder. With
+    // `C2` set, how far `FPREM` got is the implementation's own business,
+    // and the two do not stop at the same place.
     let partial = matches!(input.code.as_slice(), [.., 0xd9, 0xf5 | 0xf8])
         && word(&native.fx, 2) & 0x0400 != 0
         && word(&core.fx, 2) & 0x0400 != 0;
-    let patched = if trapped {
-        let mut same = core.clone();
-        same.fx[2..5].copy_from_slice(&native.fx[2..5]);
-        same.fx[32..160].copy_from_slice(&native.fx[32..160]);
-        same.tag = native.tag;
-        Some(same)
-    } else if partial {
+    let patched = if partial {
         let mut same = core.clone();
         same.fx[32..42].copy_from_slice(&native.fx[32..42]);
         same.tag = native.tag;
@@ -1454,10 +1468,17 @@ fn the_core_and_the_processor_agree_on_single_instructions() {
     // signature and what differs -> (count, first example)
     let mut found: BTreeMap<String, (u64, Vec<String>)> = BTreeMap::new();
     let mut total = 0u64;
+    // How many cases reached the one x87 response that is a different
+    // *result*: an overflow or underflow the control word leaves unmasked.
+    let mut trapped = 0u64;
     for _ in 0..cases {
         let input = generate(&mut rng, &forms, only);
         native.reset_arena(&image);
         let want = native.run(&input);
+        let word = |fx: &[u8; 512], at: usize| u16::from_le_bytes([fx[at], fx[at + 1]]);
+        if word(&want.fx, 2) & !word(&input.fx, 2) & !word(&input.fx, 0) & 0x18 != 0 {
+            trapped += 1;
+        }
         for core in &cores {
             let got = core.run(&input, &image);
             if let Some((what, detail)) = difference(&want, &got, &input, &image) {
@@ -1480,6 +1501,7 @@ fn the_core_and_the_processor_agree_on_single_instructions() {
         }
     }
     eprintln!("{total} mismatches in {cases} cases (seed {seed})");
+    eprintln!("{trapped} cases raised an unmasked x87 overflow or underflow");
     assert!(
         report_only || total == 0,
         "the core and the processor disagree; the list is above"

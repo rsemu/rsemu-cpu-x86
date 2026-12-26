@@ -34,7 +34,7 @@ exclude = [
 ]
 
 [dependencies]
-rsemu-float = { version = "0.2.4", default-features = false, optional = true }
+rsemu-float = { version = "0.2.5", default-features = false, optional = true }
 rsemu-core = { version = "0.2.11", default-features = false, optional = true }
 rsemu-ir = { version = "0.2", default-features = false, optional = true }
 rsemu-jit = { version = "0.2", default-features = false, optional = true }
