@@ -1244,6 +1244,17 @@ impl Exec<'_> {
                     return Ok(());
                 }
                 memory_denormal = fl.contains(Flags::DENORMAL);
+                // Widening made a signaling NaN quiet, and which NaN an
+                // operation returns is decided on the operands as they
+                // were: a quiet NaN beside a signaling one, and between two
+                // signaling ones the larger significand *before* either is
+                // made quiet (*Intel SDM* volume 1 table 4-7). So the
+                // arithmetic is given it signaling again.
+                let v = if fl.contains(Flags::INVALID) {
+                    F80::new(v.sign_exp, v.sig & !(1 << 62))
+                } else {
+                    v
+                };
                 (Some(v), true)
             }
         };

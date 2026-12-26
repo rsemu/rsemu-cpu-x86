@@ -10239,6 +10239,69 @@ mod fp {
     }
 
     #[test]
+    fn a_signaling_nan_in_memory_is_ranked_before_it_is_made_quiet() {
+        // *Intel SDM* volume 1 table 4-7: of a signaling and a quiet NaN the
+        // quiet one is the result — not the larger significand, which is
+        // the rule between two of a kind. The memory operand here has the
+        // larger one (`DDCD2F...` once quiet, against `C26055...`), and a
+        // processor leaves the register as it was (an AMD Zen 5 part).
+        let quiet = F80::new(0x7fff, 0xc260_55fa_9270_f791);
+        for (opcode, digit) in [(0xd8, 0), (0xd8, 4), (0xd8, 5), (0xd8, 1), (0xd8, 7)] {
+            let pc = x87pc();
+            write80(&pc, fpat::DATA + 0x20, quiet);
+            write64(&pc, fpat::DATA, 0xff9d_cd2f); // a negative signaling NaN
+            let mut code = prologue(&pc, cw::RESET);
+            code.push(0xdb);
+            code.extend_from_slice(&disp32(5, fpat::DATA + 0x20));
+            code.push(opcode);
+            code.extend_from_slice(&disp32(digit, fpat::DATA));
+            code.push(0xf4);
+            run(&pc, &code);
+            let x = pc.cpu.x87();
+            assert_eq!(x.raw(0), quiet, "/{digit}");
+            assert_eq!(x.status & sw::EXCEPTIONS, sw::IE, "/{digit}");
+        }
+        // Two signaling NaNs: the larger significand as they stand, and
+        // the register's `B10751...` is larger than the memory operand's
+        // `A3911A...` — though not than what that becomes once quiet,
+        // `E3911A...`. The register's is the result, made quiet.
+        let pc = x87pc();
+        write80(
+            &pc,
+            fpat::DATA + 0x20,
+            F80::new(0xffff, 0xb107_51b6_573a_97e1),
+        );
+        write64(&pc, fpat::DATA, 0xffa3_911a);
+        let mut code = prologue(&pc, cw::RESET);
+        code.push(0xdb);
+        code.extend_from_slice(&disp32(5, fpat::DATA + 0x20));
+        code.push(0xd8); // fmul dword
+        code.extend_from_slice(&disp32(1, fpat::DATA));
+        code.push(0xf4);
+        run(&pc, &code);
+        let x = pc.cpu.x87();
+        assert_eq!(x.raw(0), F80::new(0xffff, 0xf107_51b6_573a_97e1));
+        assert_eq!(x.status & sw::EXCEPTIONS, sw::IE);
+        // With no NaN beside it, the signaling one is made quiet and is the
+        // result; and unmasked, it stops the instruction.
+        for (control, want) in [
+            (cw::RESET, F80::new(0xffff, 0xddcd_2f00_0000_0000)),
+            (cw::RESET & !cw::IM, ONE),
+        ] {
+            let pc = x87pc();
+            write64(&pc, fpat::DATA, 0xff9d_cd2f);
+            let mut code = prologue(&pc, control);
+            code.extend_from_slice(&[0xd9, 0xe8, 0xd8]); // fld1 ; fadd dword
+            code.extend_from_slice(&disp32(0, fpat::DATA));
+            code.push(0xf4);
+            run(&pc, &code);
+            let x = pc.cpu.x87();
+            assert_eq!(x.raw(0), want);
+            assert_eq!(x.status & sw::EXCEPTIONS, sw::IE);
+        }
+    }
+
+    #[test]
     fn fchs_and_fabs_move_the_sign_of_an_unsupported_encoding_and_nothing_else() {
         // An unnormal: a biased exponent and no integer bit.
         let pc = x87pc();
