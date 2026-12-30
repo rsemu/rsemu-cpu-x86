@@ -53,6 +53,12 @@
 //! memory. Not the x87 instruction and operand pointers: recent parts
 //! record them only for an instruction that raised an unmasked exception.
 //!
+//! A host using five-level paging can take a page fault at a stack
+//! address that is non-canonical on the four-level core. We count this
+//! signal difference separately only when the Linux signal frame confirms
+//! a page fault at such an address and the core raised #SS. All register,
+//! flag and memory comparisons still apply.
+//!
 //! Two more things are left out, each where it is decided
 //! ([`difference`], [`undefined_flags`]): memory after an `ENTER` that
 //! faults, which a processor has torn and the core has not; and the value
@@ -99,6 +105,10 @@ const FLAGS: u64 = 0xcd5;
 struct Outcome {
     /// The signal, or zero.
     signal: u8,
+    /// Exception vector on a fault, zero otherwise.
+    vector: u8,
+    /// Host page-fault address, meaningful only for a native #PF.
+    cr2: u64,
     /// `RAX`, `RCX`, `RDX`, `RBX`, `RSP`, `RBP`, `RSI`, `RDI`, `R8`-`R15`.
     gpr: [u64; 16],
     /// `RFLAGS`, masked to [`FLAGS`].
@@ -135,6 +145,8 @@ mod native {
     const FAULT_RIP: u64 = STATE + 0x198;
     const ARMED: u64 = STATE + 0x1a0;
     const HOST_FLAGS: u64 = STATE + 0x1a8;
+    const TRAPNO: u64 = STATE + 0x1b0;
+    const CR2: u64 = STATE + 0x1b8;
     const IN_FX: u64 = STATE + 0x200;
     const OUT_FX: u64 = STATE + 0x400;
     const HOST_FX: u64 = STATE + 0x600;
@@ -212,6 +224,10 @@ mod native {
             (OUT_FLAGS as *mut u64).write(gregs.add(17).read());
             (FAULT_RIP as *mut u64).write(gregs.add(16).read());
             (SIGNO as *mut u64).write(signo as u64);
+            // Linux x86-64 ucontext_t, REG_TRAPNO and REG_CR2. Only
+            // trust CR2 when this particular instruction raised #PF.
+            (TRAPNO as *mut u64).write(gregs.add(20).read());
+            (CR2 as *mut u64).write(gregs.add(22).read());
             let fp = context.add(224).cast::<*const u8>().read();
             core::ptr::copy_nonoverlapping(fp, OUT_FX as *mut u8, 512);
             gregs.add(16).write((RECOVER_AT as *const u64).read());
@@ -377,6 +393,16 @@ mod native {
                 let arena = core::slice::from_raw_parts(ARENA as *const u8, ARENA_LEN).to_vec();
                 Outcome {
                     signal,
+                    vector: if signal == 0 {
+                        0
+                    } else {
+                        (TRAPNO as *const u64).read() as u8
+                    },
+                    cr2: if signal == 0 {
+                        0
+                    } else {
+                        (CR2 as *const u64).read()
+                    },
                     gpr,
                     flags: (OUT_FLAGS as *const u64).read() & FLAGS,
                     fx,
@@ -605,10 +631,12 @@ impl Core {
         self.cpu.xrstor_area(&area, 3).expect("a legal image");
 
         let run = self.cpu.run_to_exit_ticks(1 << 20);
+        let mut vector = 0;
         let signal = match run.exit {
             Some(exit) if exit.reason == ExitReason::SYSCALL && exit.pc == TEST + len as u64 => 0,
             Some(exit) if exit.reason == ExitReason::FAULT && exit.pc == TEST => {
-                match exit.detail as u8 {
+                vector = exit.detail as u8;
+                match vector {
                     6 => 4,
                     1 | 3 => 5,
                     12 | 17 => 7,
@@ -634,6 +662,8 @@ impl Core {
         let _ = &self.code;
         Outcome {
             signal,
+            vector,
+            cr2: 0,
             gpr,
             flags: u64::from(regs.eflags) & FLAGS,
             fx,
@@ -1182,6 +1212,34 @@ fn generate(rng: &mut Rng, forms: &[Form], only: Option<u8>) -> Input {
     }
 }
 
+/// Intel SDM vol. 3A, "4-Level Paging and 5-Level Paging". When
+/// CR4.LA57 is set, bits 63:57 must equal bit 56. With four levels
+/// bits 63:48 must equal bit 47. CPUID alone cannot say which mode
+/// the host kernel enabled. An actual page fault supplies that evidence.
+fn wider_host_stack_fault(host_vector: u8, cr2: u64, core_vector: u8) -> bool {
+    host_vector == 14
+        && core_vector == 12
+        && matches!(cr2 >> 56, 0 | 0xff)
+        && !rsemu_cpu_x86::prot::canonical(cr2)
+}
+
+#[test]
+fn only_a_page_fault_outside_the_four_level_range_explains_a_stack_fault() {
+    for addr in [0x0000_8000_0000_0000, 0xff63_d800_7000_103d] {
+        assert!(wider_host_stack_fault(14, addr, 12));
+        assert!(!wider_host_stack_fault(13, addr, 12));
+        assert!(!wider_host_stack_fault(14, addr, 17));
+    }
+    for addr in [
+        0x7fff_ffff_ffff,
+        0xffff_8000_0000_0000,
+        1 << 56,
+        0xfe00_0000_0000_0000,
+    ] {
+        assert!(!wider_host_stack_fault(14, addr, 12));
+    }
+}
+
 /// What differs between the processor's outcome and the core's, as a short
 /// list of names and a longer description.
 fn difference(
@@ -1189,6 +1247,7 @@ fn difference(
     core: &Outcome,
     input: &Input,
     image: &[u8],
+    wider_faults: &mut u64,
 ) -> Option<(String, String)> {
     const NAMES: [&str; 16] = [
         "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
@@ -1196,11 +1255,16 @@ fn difference(
     ];
     let mut what = Vec::new();
     let mut detail = String::new();
-    if native.signal != core.signal {
+    if native.signal == 11
+        && core.signal == 7
+        && wider_host_stack_fault(native.vector, native.cr2, core.vector)
+    {
+        *wider_faults += 1;
+    } else if native.signal != core.signal {
         what.push("signal");
         detail += &format!(
-            " signal: core {} cpu {} (rsp {:#x} rbp {:#x});",
-            core.signal, native.signal, input.gpr[4], input.gpr[5]
+            " signal: core {} cpu {} (vectors {} vs {}, rsp {:#x} rbp {:#x});",
+            core.signal, native.signal, core.vector, native.vector, input.gpr[4], input.gpr[5]
         );
     }
     let mut registers = false;
@@ -1471,7 +1535,8 @@ fn the_core_and_the_processor_agree_on_single_instructions() {
     // How many cases reached the one x87 response that is a different
     // *result*: an overflow or underflow the control word leaves unmasked.
     let mut trapped = 0u64;
-    for _ in 0..cases {
+    let mut wider_faults = 0;
+    for case in 0..cases {
         let input = generate(&mut rng, &forms, only);
         native.reset_arena(&image);
         let want = native.run(&input);
@@ -1481,14 +1546,17 @@ fn the_core_and_the_processor_agree_on_single_instructions() {
         }
         for core in &cores {
             let got = core.run(&input, &image);
-            if let Some((what, detail)) = difference(&want, &got, &input, &image) {
+            if let Some((what, detail)) = difference(&want, &got, &input, &image, &mut wider_faults)
+            {
                 total += 1;
                 let key = format!("{} [{}] {}", signature(&input.code), core.name, what);
                 let bytes: Vec<String> = input.code.iter().map(|b| format!("{b:02x}")).collect();
                 let entry = found.entry(key).or_insert_with(|| (0, Vec::new()));
                 entry.0 += 1;
                 if entry.1.len() < examples {
-                    entry.1.push(format!("{}:{}", bytes.join(" "), detail));
+                    entry
+                        .1
+                        .push(format!("case {case} {}:{}", bytes.join(" "), detail));
                 }
             }
         }
@@ -1499,6 +1567,9 @@ fn the_core_and_the_processor_agree_on_single_instructions() {
         for example in shown {
             eprintln!("        {example}");
         }
+    }
+    if wider_faults != 0 {
+        eprintln!("{wider_faults} engine comparisons raised #SS where the 57-bit host raised #PF");
     }
     eprintln!("{total} mismatches in {cases} cases (seed {seed})");
     eprintln!("{trapped} cases raised an unmasked x87 overflow or underflow");
