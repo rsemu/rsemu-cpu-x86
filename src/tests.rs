@@ -6925,6 +6925,29 @@ mod long_mode {
     }
 
     #[test]
+    fn register_sources_respect_width_and_rex_byte_selection() {
+        let pc = run64(&[
+            0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, // mov rax, 0x0807060504030201
+            0x40, 0xb4, 0x33, // mov spl, 0x33
+            0x49, 0xbc, 9, 10, 11, 12, 13, 14, 15, 16, // mov r12, 0x100f0e0d0c0b0a09
+            0x0f, 0xb6, 0xcc, // movzx ecx, ah
+            0x40, 0x0f, 0xb6, 0xd4, // movzx edx, spl
+            0x41, 0x0f, 0xb6, 0xdc, // movzx ebx, r12b
+            0x41, 0x0f, 0xb7, 0xf4, // movzx esi, r12w
+            0x41, 0x8b, 0xfc, // mov edi, r12d
+            0x4d, 0x8b, 0xc4, // mov r8, r12
+            0xf4,
+        ]);
+        let regs = pc.regs();
+        assert_eq!(regs.rcx, 2);
+        assert_eq!(regs.rdx, 0x33);
+        assert_eq!(regs.rbx, 9);
+        assert_eq!(regs.rsi, 0x0a09);
+        assert_eq!(regs.rdi, 0x0c0b_0a09);
+        assert_eq!(regs.qword(8), 0x100f_0e0d_0c0b_0a09);
+    }
+
+    #[test]
     fn rip_relative_addressing_counts_from_the_end_of_the_instruction() {
         // SDM volume 2 §2.2.1.6. The displacement is added to the address of
         // the *next* instruction, so an addressing mode's result depends on

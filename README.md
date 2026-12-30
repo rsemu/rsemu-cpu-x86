@@ -77,15 +77,17 @@ To isolate a row, add `--only long64/alu-loop` or `--only paged32/memcpy`.
 For Callgrind, count instructions inside `X86::run_budget` and include the
 warm-up when dividing by guest instructions. On x86-64, one million guest
 instructions and one repetition plus the warm-up gave these counts with
-the aligned fetch check and cached integer operand selection.
+the aligned fetch check and cached integer operand selection. The last
+column includes inlining the operand read and masking register values
+to the requested width.
 
-| Workload | Previous | With both changes |
-| --- | ---: | ---: |
-| `long64/alu-loop` | 755 | 641 |
-| `long64/call-ret` | 812 | 783 |
-| `long64/load-heavy` | 849 | 765 |
-| `paged32/memcpy` | 779 | 687 |
-| `prot32/branchy` | 668 | 582 |
+| Workload | Previous | Fetch and operand cache | Plus register reads |
+| --- | ---: | ---: | ---: |
+| `long64/alu-loop` | 755 | 641 | 588 |
+| `long64/call-ret` | 812 | 783 | 781 |
+| `long64/load-heavy` | 849 | 765 | 755 |
+| `paged32/memcpy` | 779 | 687 | 650 |
+| `prot32/branchy` | 668 | 582 | 551 |
 
 The cache compares instruction bytes on every hit. It remembers the
 register numbers and addressing form. Values, effective addresses,

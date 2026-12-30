@@ -4161,10 +4161,18 @@ impl<'a> Exec<'a> {
         self.read_operand(f, Operand::of(f, arg), size)
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_operand(&mut self, f: &Fields, operand: Operand, size: u8) -> Ex<u64> {
         match operand {
-            Operand::Register(n) => Ok(self.state.regs.read(n, size, f.has_rex())),
+            Operand::Register(n) => {
+                // AH..BH need the legacy byte decoder. Every other read
+                // can share the same width mask as memory and immediates.
+                if size == 1 && !f.has_rex() {
+                    Ok(u64::from(self.state.regs.byte(n)))
+                } else {
+                    Ok(self.state.regs.qword(n) & Self::mask(size))
+                }
+            }
             Operand::Memory => {
                 let (sr, off) = self.ea();
                 Ok(self.read_mem(sr, off, size)? & Self::mask(size))
