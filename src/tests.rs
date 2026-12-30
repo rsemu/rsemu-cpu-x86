@@ -15842,6 +15842,51 @@ mod fetch_window {
     // decoded at, and found by its linear address. Each test below changes one
     // of the three under a remembered entry and expects the other decode.
 
+    /// Replacing just ModRM changes both the selected register and
+    /// whether an access takes place. A hit remembers the addressing
+    /// form but must still read the current values of AH and BX.
+    #[test]
+    fn a_cached_operand_tracks_registers_and_a_rewritten_modrm() {
+        for skew in 0..8 {
+            let (cpu, ram, _mem) = build(true, &[]);
+            let at = CODE + skew;
+            ram.write_u8(at, 0x00).unwrap(); // add r/m8,r8
+            for (modrm, ah, bx) in [
+                (0xe0, 0x11, TARGET), // add al,ah
+                (0xe0, 0x22, TARGET),
+                (0x27, 0x33, TARGET), // add [bx],ah
+                (0x27, 0x44, TARGET + 1),
+                (0xe3, 0x55, TARGET), // add bl,ah
+                (0xe0, 0x66, TARGET),
+            ] {
+                ram.write_u8(at + 1, modrm).unwrap();
+                ram.write_u8(bx, 7).unwrap();
+                let mut regs = cpu.regs();
+                regs.rip = at;
+                regs.rax = u64::from(ah) << 8 | 3;
+                regs.rbx = bx;
+                cpu.set_regs(regs);
+                assert!(cpu.step() > 0);
+                let regs = cpu.regs();
+                assert_eq!(regs.rip, at + 2);
+                assert_eq!(regs.byte(4), ah);
+                assert_eq!(regs.byte(0), if modrm == 0xe0 { ah + 3 } else { 3 });
+                assert_eq!(
+                    regs.rbx,
+                    if modrm == 0xe3 {
+                        bx + u64::from(ah)
+                    } else {
+                        bx
+                    }
+                );
+                assert_eq!(
+                    ram.read_u8(bx).unwrap(),
+                    if modrm == 0x27 { ah + 7 } else { 7 }
+                );
+            }
+        }
+    }
+
     /// The same address, other bytes: an instruction replaced by a longer one
     /// with the same first byte, then by a shorter one, is decoded afresh
     /// each time — the comparison is of every byte, not of the opcode.

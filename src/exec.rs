@@ -618,6 +618,38 @@ enum EaKind {
     Direct,
 }
 
+/// What can be resolved about an operand from its encoding. The
+/// register number includes the extension bits, but the value, effective
+/// address and all architectural checks are still taken at execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operand {
+    Register(u8),
+    Memory,
+    Immediate,
+    Other(Arg),
+}
+
+impl Operand {
+    fn of(f: &Fields, arg: Arg) -> Self {
+        match arg {
+            Arg::Eb | Arg::Ev | Arg::Ew | Arg::Ed | Arg::Ey => {
+                if f.modrm.is_some_and(|m| m.is_register()) {
+                    Self::Register(f.rm_num())
+                } else {
+                    Self::Memory
+                }
+            }
+            Arg::Gb | Arg::Gv | Arg::Gw | Arg::Gy => Self::Register(f.reg_num()),
+            Arg::By => Self::Register(f.vvvv()),
+            Arg::Rb | Arg::Rv => Self::Register(f.opcode_reg()),
+            Arg::Ax => Self::Register(0),
+            Arg::Ob | Arg::Ov => Self::Memory,
+            Arg::Ib | Arg::Iw | Arg::Iv | Arg::Iz | Arg::Ibs => Self::Immediate,
+            _ => Self::Other(arg),
+        }
+    }
+}
+
 /// What an instruction's decode settles before anything executes: the facts
 /// [`Exec::instruction`] derives from [`Fields`] **and from nothing else**,
 /// worked out once beside the decode rather than once per execution.
@@ -641,6 +673,9 @@ struct Plan {
     /// the encoding is not an x87 escape opcode, not VEX, and not an x87, MMX
     /// or SSE operation — the five families it routes elsewhere first.
     integer: bool,
+    /// Resolved once for ordinary integer arithmetic, tests and moves.
+    dst: Operand,
+    src: Operand,
 }
 
 impl Plan {
@@ -676,6 +711,8 @@ impl Plan {
         };
         Plan {
             size: Exec::width(f),
+            dst: Operand::of(f, insn.dst),
+            src: Operand::of(f, insn.src),
             clocks: insn.op.clocks(),
             ea,
             locks: Exec::locks_the_bus(f),
@@ -867,6 +904,15 @@ impl DecodeMemo {
         // An empty slot has a length of zero, which no instruction has.
         if slot.fields.bits != bits || len.wrapping_sub(1) >= run {
             return None;
+        }
+        // Most encodings fit within the first naturally aligned word.
+        // Compare those directly so a hit does not set up a second
+        // read or enter the byte-wise path for big-endian mappings.
+        let skip = base & 7;
+        if skip + len <= 8 && span.endian() == Endian::Little {
+            let word = span.read_value(base - skip, Width::U64)?;
+            let different = (word >> (8 * skip)) ^ slot.lo;
+            return (different & Decoded::low_bytes(len) == 0).then_some(index);
         }
         let lo = Decoded::window(span, base, len.min(8))?;
         if (lo ^ slot.lo) & Decoded::low_bytes(len) != 0 {
@@ -3852,10 +3898,11 @@ impl<'a> Exec<'a> {
     ///
     /// # What is not
     ///
-    /// The bytes are still read one at a time, live, in order, from the store
-    /// the bus would have reached — the decoder may be reading an instruction
-    /// the previous one has just written. And the per-byte effects are all
-    /// applied, after the fact and in one go: the clocks (a sum, and nothing
+    /// A hit still compares every instruction byte with live memory.
+    /// A miss reads the stream one byte at a time from the same store.
+    /// The previous instruction may have changed any of those bytes.
+    /// The per-byte effects are applied together after the fetch:
+    /// the clocks (a sum, and nothing
     /// reads the counter between two fetches — a fetch is not published,
     /// see [`Exec::fetch_read`]), the instruction pointer, and the open-bus
     /// latch, which holds the last byte fetched.
@@ -4111,27 +4158,27 @@ impl<'a> Exec<'a> {
 
     /// Read one operand at `size` bytes.
     pub(super) fn read_arg(&mut self, f: &Fields, arg: Arg, size: u8) -> Ex<u64> {
-        // Borrowed, not copied: the register file is a couple of hundred
-        // bytes and this is called for every operand of every instruction.
-        // The arms that go on to touch memory take `&mut self` and read no
-        // register afterwards, so the borrow has ended by then.
+        self.read_operand(f, Operand::of(f, arg), size)
+    }
+
+    #[inline]
+    fn read_operand(&mut self, f: &Fields, operand: Operand, size: u8) -> Ex<u64> {
+        match operand {
+            Operand::Register(n) => Ok(self.state.regs.read(n, size, f.has_rex())),
+            Operand::Memory => {
+                let (sr, off) = self.ea();
+                Ok(self.read_mem(sr, off, size)? & Self::mask(size))
+            }
+            Operand::Immediate => Ok(f.imm & Self::mask(size)),
+            Operand::Other(arg) => self.read_other(f, arg, size),
+        }
+    }
+
+    #[inline(never)]
+    fn read_other(&mut self, f: &Fields, arg: Arg, size: u8) -> Ex<u64> {
         let regs = &self.state.regs;
         let rex = f.has_rex();
         let value = match arg {
-            // `Ey` is `Ev` with its width taken from `REX.W` rather than from
-            // the effective operand size — which the caller has already
-            // resolved into `size`, because a mandatory `66` has spoken for
-            // the operand-size field and `Fields::opsize` cannot be trusted
-            // here.
-            Arg::Eb | Arg::Ev | Arg::Ew | Arg::Ed | Arg::Ey => match f.modrm {
-                Some(m) if m.is_register() => regs.read(f.rm_num(), size, rex),
-                _ => {
-                    let (sr, off) = self.ea();
-                    self.read_mem(sr, off, size)?
-                }
-            },
-            Arg::Gb | Arg::Gv | Arg::Gw | Arg::Gy => regs.read(f.reg_num(), size, rex),
-            Arg::By => regs.read(f.vvvv(), size, rex),
             Arg::Rd => regs.read(f.rm_num(), self.system_reg_size(), rex),
             Arg::Cd => self.read_control(f.reg_num())?,
             Arg::Dd => self.read_debug(f.reg_num())?,
@@ -4144,20 +4191,13 @@ impl<'a> Exec<'a> {
                 u64::from(regs.segment(index))
             }
             Arg::Sr => u64::from(regs.segment((f.opcode >> 3) & 7)),
-            Arg::Ib | Arg::Iw | Arg::Iv | Arg::Iz | Arg::Ibs => f.imm & Self::mask(size),
-            Arg::Rb | Arg::Rv => regs.read(f.opcode_reg(), size, rex),
             Arg::Al => u64::from(regs.byte(0)),
-            Arg::Ax => regs.read(0, size, rex),
             Arg::Cl => u64::from(regs.byte(1)),
             Arg::Dx => regs.read(2, 2, rex),
             Arg::One => 1,
             Arg::M | Arg::Mp | Arg::Ms => self.ea().1,
-            Arg::Ob | Arg::Ov => {
-                let (sr, off) = self.ea();
-                self.read_mem(sr, off, size)?
-            }
-            // String operands are driven by `string_step`, which knows which
-            // pointer moves; nothing else should ask for one.
+            // String operands are driven by string_step, which knows
+            // which pointer moves. Nothing else should ask for one.
             _ => 0,
         };
         // The width the *result* is narrowed to is the operand's, and for the
@@ -4191,19 +4231,29 @@ impl<'a> Exec<'a> {
 
     /// Write one operand at `size` bytes.
     pub(super) fn write_arg(&mut self, f: &Fields, arg: Arg, size: u8, value: u64) -> Ex<()> {
+        self.write_operand(f, Operand::of(f, arg), size, value)
+    }
+
+    #[inline]
+    fn write_operand(&mut self, f: &Fields, operand: Operand, size: u8, value: u64) -> Ex<()> {
+        match operand {
+            Operand::Register(n) => {
+                self.state.regs.write(n, size, f.has_rex(), value);
+                Ok(())
+            }
+            Operand::Memory => {
+                let (sr, off) = self.ea();
+                self.write_mem(sr, off, size, value)
+            }
+            Operand::Immediate => Ok(()),
+            Operand::Other(arg) => self.write_other(f, arg, value),
+        }
+    }
+
+    #[inline(never)]
+    fn write_other(&mut self, f: &Fields, arg: Arg, value: u64) -> Ex<()> {
         let rex = f.has_rex();
         match arg {
-            Arg::Eb | Arg::Ev | Arg::Ew | Arg::Ed | Arg::Ey => match f.modrm {
-                Some(m) if m.is_register() => self.state.regs.write(f.rm_num(), size, rex, value),
-                _ => {
-                    let (sr, off) = self.ea();
-                    self.write_mem(sr, off, size, value)?;
-                }
-            },
-            Arg::Gb | Arg::Gv | Arg::Gw | Arg::Gy => {
-                self.state.regs.write(f.reg_num(), size, rex, value);
-            }
-            Arg::By => self.state.regs.write(f.vvvv(), size, rex, value),
             Arg::Rd => {
                 let width = self.system_reg_size();
                 self.state.regs.write(f.rm_num(), width, rex, value);
@@ -4220,15 +4270,9 @@ impl<'a> Exec<'a> {
                 let index = (f.opcode >> 3) & 7;
                 self.load_segment(index, value as u16)?;
             }
-            Arg::Rb | Arg::Rv => self.state.regs.write(f.opcode_reg(), size, rex, value),
             Arg::Al => self.state.regs.set_byte(0, value as u8),
-            Arg::Ax => self.state.regs.write(0, size, rex, value),
             Arg::Cl => self.state.regs.set_byte(1, value as u8),
             Arg::Dx => self.state.regs.write(2, 2, rex, value),
-            Arg::Ob | Arg::Ov => {
-                let (sr, off) = self.ea();
-                self.write_mem(sr, off, size, value)?;
-            }
             _ => {}
         }
         Ok(())
@@ -4240,11 +4284,10 @@ impl<'a> Exec<'a> {
 
     #[inline]
     fn execute(&mut self, f: &Fields, plan: Plan) -> Ex<()> {
-        let size = plan.size;
         if !plan.integer {
-            return self.execute_extension(f, size);
+            return self.execute_extension(f, plan);
         }
-        self.execute_integer(f, size)
+        self.execute_integer(f, plan)
     }
 
     /// The five families that are dispatched ahead of the integer match.
@@ -4256,7 +4299,7 @@ impl<'a> Exec<'a> {
     /// unit, whose row is not an x87 operation) carries on into the integer
     /// match exactly as it did.
     #[inline(never)]
-    fn execute_extension(&mut self, f: &Fields, size: u8) -> Ex<()> {
+    fn execute_extension(&mut self, f: &Fields, plan: Plan) -> Ex<()> {
         let insn = f.insn;
         // A part with **no** floating-point unit answers every escape the way
         // this core did before there was one: `#NM` with `CR0.EM` or `CR0.TS`
@@ -4301,45 +4344,46 @@ impl<'a> Exec<'a> {
         if insn.op.is_simd() {
             return self.sse_instruction(f);
         }
-        self.execute_integer(f, size)
+        self.execute_integer(f, plan)
     }
 
     /// The integer instruction set, and everything else that is not one of
     /// [`Exec::execute_extension`]'s five families.
     #[allow(clippy::too_many_lines)]
-    fn execute_integer(&mut self, f: &Fields, size: u8) -> Ex<()> {
+    fn execute_integer(&mut self, f: &Fields, plan: Plan) -> Ex<()> {
+        let size = plan.size;
         let insn = f.insn;
         match insn.op {
             Op::UD => return Err(Fault::bare(VEC_UD)),
             Op::ADD | Op::ADC | Op::SUB | Op::SBB | Op::CMP | Op::AND | Op::OR | Op::XOR => {
-                self.arith(f, size)?;
+                self.arith(f, plan)?;
             }
             Op::TEST => {
-                let a = self.read_arg(f, insn.dst, size)?;
-                let b = self.read_arg(f, insn.src, size)?;
+                let a = self.read_operand(f, plan.dst, size)?;
+                let b = self.read_operand(f, plan.src, size)?;
                 self.logic_flags(a & b, size);
             }
             Op::INC | Op::DEC => {
                 let carry = self.flag(flags::CF);
-                let a = self.read_arg(f, insn.dst, size)?;
+                let a = self.read_operand(f, plan.dst, size)?;
                 let r = if insn.op == Op::INC {
                     self.add(a, 1, false, size)
                 } else {
                     self.sub(a, 1, false, size)
                 };
-                self.write_arg(f, insn.dst, size, r)?;
+                self.write_operand(f, plan.dst, size, r)?;
                 self.set_flag(flags::CF, carry);
             }
             Op::NOT => {
-                let a = self.read_arg(f, insn.dst, size)?;
-                self.write_arg(f, insn.dst, size, !a)?;
+                let a = self.read_operand(f, plan.dst, size)?;
+                self.write_operand(f, plan.dst, size, !a)?;
             }
             Op::NEG => {
-                let a = self.read_arg(f, insn.dst, size)?;
+                let a = self.read_operand(f, plan.dst, size)?;
                 let r = self.sub(0, a, false, size);
-                self.write_arg(f, insn.dst, size, r)?;
+                self.write_operand(f, plan.dst, size, r)?;
             }
-            Op::MOV => self.mov(f, size)?,
+            Op::MOV => self.mov(f, plan)?,
             Op::MOVZX | Op::MOVSX => {
                 let src_size = if insn.src == Arg::Eb { 1 } else { 2 };
                 let raw = self.read_arg(f, insn.src, src_size)?;
@@ -4967,7 +5011,8 @@ impl<'a> Exec<'a> {
     }
 
     /// `MOV`, which needs three special cases the generic path cannot express.
-    fn mov(&mut self, f: &Fields, size: u8) -> Ex<()> {
+    fn mov(&mut self, f: &Fields, plan: Plan) -> Ex<()> {
+        let size = plan.size;
         let insn = f.insn;
         // `MOV Sreg,r/m` on a 386 cannot name `CS`: the only way to change the
         // code segment is a control transfer. An 8086 allows it, and the
@@ -4997,8 +5042,8 @@ impl<'a> Exec<'a> {
             }
             return Ok(());
         }
-        let value = self.read_arg(f, insn.src, size)?;
-        self.write_arg(f, insn.dst, size, value)
+        let value = self.read_operand(f, plan.src, size)?;
+        self.write_operand(f, plan.dst, size, value)
     }
 
     /// The I/O port an `IN` or `OUT` names.
@@ -5080,11 +5125,12 @@ impl<'a> Exec<'a> {
         }
     }
 
-    fn arith(&mut self, f: &Fields, size: u8) -> Ex<()> {
+    fn arith(&mut self, f: &Fields, plan: Plan) -> Ex<()> {
+        let size = plan.size;
         let insn = f.insn;
         let carry = self.flag(flags::CF);
-        let a = self.read_arg(f, insn.dst, size)?;
-        let b = self.read_arg(f, insn.src, size)?;
+        let a = self.read_operand(f, plan.dst, size)?;
+        let b = self.read_operand(f, plan.src, size)?;
         let r = match insn.op {
             Op::ADD => self.add(a, b, false, size),
             Op::ADC => self.add(a, b, carry, size),
@@ -5107,7 +5153,7 @@ impl<'a> Exec<'a> {
             }
         };
         if insn.op != Op::CMP {
-            self.write_arg(f, insn.dst, size, r)?;
+            self.write_operand(f, plan.dst, size, r)?;
         }
         Ok(())
     }

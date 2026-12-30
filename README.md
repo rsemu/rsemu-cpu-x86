@@ -63,6 +63,34 @@ the local dependencies. Each checkout has its own Git history.
 See [the project guidelines](https://github.com/rsemu/rsemu/blob/master/CLAUDE.md)
 for design rules, source provenance and commit conventions.
 
+## Measuring the interpreter
+
+Run the budgeted interpreter workloads with paging off, with legacy
+paging and in 64-bit mode. The harness reports median guest instruction
+throughput and the range over the requested repetitions.
+
+```sh
+cargo bench --all-features --bench x86_dispatch -- --interp --path budget --insns 10000000 --reps 7
+```
+
+To isolate a row, add `--only long64/alu-loop` or `--only paged32/memcpy`.
+For Callgrind, count instructions inside `X86::run_budget` and include the
+warm-up when dividing by guest instructions. On x86-64, one million guest
+instructions and one repetition plus the warm-up gave these counts with
+the aligned fetch check and cached integer operand selection.
+
+| Workload | Previous | With both changes |
+| --- | ---: | ---: |
+| `long64/alu-loop` | 755 | 641 |
+| `long64/call-ret` | 812 | 783 |
+| `long64/load-heavy` | 849 | 765 |
+| `paged32/memcpy` | 779 | 687 |
+| `prot32/branchy` | 668 | 582 |
+
+The cache compares instruction bytes on every hit. It remembers the
+register numbers and addressing form. Values, effective addresses,
+access checks and bus cycles still come from the current instruction.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
