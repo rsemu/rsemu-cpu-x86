@@ -3792,7 +3792,11 @@ impl<'a> Exec<'a> {
     // Decode
     // -----------------------------------------------------------------
 
-    #[inline]
+    // Two calls in instruction, one for each restart strategy. With
+    // ordinary inline LLVM keeps the shared setup out of line. Inlining
+    // just this part saves 4 to 14 host instructions per guest instruction
+    // on the x86_dispatch interpreter workloads (Callgrind, x86-64).
+    #[inline(always)]
     fn begin_decoded(&mut self, decoded: &Decoded) {
         self.insn_len = decoded.fields.len;
         self.prepare_ea(&decoded.fields, decoded.plan.ea);
