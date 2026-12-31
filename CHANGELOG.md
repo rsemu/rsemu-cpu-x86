@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.14](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.13...v0.4.14) - 2026-12-31
+
+### Other
+
+- *(cpu-x86)* defer integer restart snapshots until a fault
 ## [0.4.13](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.12...v0.4.13) - 2026-12-30
 
 ### Other
