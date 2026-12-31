@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.15](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.14...v0.4.15) - 2026-12-31
+
+### Fixed
+
+- *(x86)* key cached decodes on the bytes actually fetched
 ## [0.4.14](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.13...v0.4.14) - 2026-12-31
 
 ### Other
