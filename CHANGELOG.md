@@ -10,6 +10,15 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.16](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.15...v0.4.16) - 2026-12-31
+
+### Fixed
+
+- *(x86)* discard stale reset and interrupt edges when rewinding
+
+### Other
+
+- *(x86)* inline decoded setup in both restart paths
 ## [0.4.15](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.14...v0.4.15) - 2026-12-31
 
 ### Fixed
