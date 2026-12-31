@@ -1336,7 +1336,9 @@ fn interpret(
     bound: &mut Boundary,
     mut exec: Exec<'_>,
 ) -> (u64, Option<Exit>, u64) {
-    exec.step();
+    let mut decoded = ::core::mem::take(&mut exec.state.decoded);
+    exec.step(&mut decoded);
+    exec.state.decoded = decoded;
     bound.interpreted = bound.interpreted.wrapping_add(1);
     // `Exec::used` rather than `Exec::step`'s answer, which differ in exactly
     // one case: a halted, shut-down, `INIT`-held or wait-for-Start-Up core

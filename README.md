@@ -78,15 +78,15 @@ For Callgrind, count instructions inside `X86::run_budget` and include the
 warm-up when dividing by guest instructions. On x86-64, one million guest
 instructions and one repetition plus the warm-up gave these counts with
 the aligned fetch check, cached integer operand selection, narrower
-register reads and deferred register snapshots.
+register reads, deferred register snapshots and borrowing decoded instructions.
 
-| Workload | Previous | Fetch and operand cache | Plus register reads | Plus deferred snapshots |
-| --- | ---: | ---: | ---: | ---: |
-| `long64/alu-loop` | 755 | 641 | 588 | 562 |
-| `long64/call-ret` | 812 | 783 | 781 | 778 |
-| `long64/load-heavy` | 849 | 765 | 755 | 732 |
-| `paged32/memcpy` | 779 | 687 | 650 | 625 |
-| `prot32/branchy` | 668 | 582 | 551 | 527 |
+| Workload | Previous | Fetch and operand cache | Plus register reads | Plus deferred snapshots | Plus borrowed decodes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `long64/alu-loop` | 755 | 641 | 588 | 562 | 548 |
+| `long64/call-ret` | 812 | 783 | 781 | 778 | 759 |
+| `long64/load-heavy` | 849 | 765 | 755 | 732 | 718 |
+| `paged32/memcpy` | 779 | 687 | 650 | 625 | 611 |
+| `prot32/branchy` | 668 | 582 | 551 | 527 | 509 |
 
 Ordinary in-page integer instructions save the instruction pointer,
 stack pointer and flags. On a fault the interpreter reconstructs the
@@ -94,8 +94,11 @@ remaining register image from unchanged registers. A byte-at-a-time
 fetch, locked operation or instruction with more complex restart
 semantics still takes the full snapshot up front.
 
-The cache compares instruction bytes on every hit. It remembers the
-register numbers and addressing form. Values, effective addresses,
+The interpreter borrows the decoded fields in place. On a miss, the
+cache key comes directly from the bytes consumed by the decoder, even
+when a second core changes RAM during the fetch. Each hit compares the
+instruction bytes again. The cache remembers the register numbers and
+addressing form. Values, effective addresses,
 access checks and bus cycles still come from the current instruction.
 
 ## License

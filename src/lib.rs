@@ -4128,6 +4128,9 @@ impl X86 {
         let single = jit.is_some();
         #[cfg(not(all(feature = "cpu-x86-lift", feature = "jit")))]
         let single = false;
+        // Keep the pure decode cache outside the mutable state for the
+        // whole budget, so an instruction can borrow its decode in place.
+        let mut decoded = ::core::mem::take(&mut state.decoded);
         let mut exec = Exec::new(state, memory, io.as_deref(), &cfg, &self.lines)
             .with_position(position.as_ref())
             .with_host(host)
@@ -4141,7 +4144,7 @@ impl X86 {
                 exec.state.reset_pending = true;
             }
             let before = exec.used;
-            exec.step();
+            exec.step(&mut decoded);
             let exit = exec.exit.take();
             if exit.is_some() || single || exec.used == before || exec.used >= exec.room {
                 break exit;
@@ -4157,6 +4160,7 @@ impl X86 {
             }
             exec.rearm();
         };
+        exec.state.decoded = decoded;
         // What was interpreted, handed to the block cache. A core whose blocks
         // were invalidated only by `advance` would serve a stale one to
         // anything that mixes this entry point with the run loop -- a monitor

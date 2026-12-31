@@ -962,38 +962,39 @@ impl DecodeMemo {
         Some(index)
     }
 
-    /// The decode in `slot`, copied out: the caller is about to execute it
-    /// with the whole core borrowed.
-    #[inline]
-    fn get(&self, slot: usize) -> Option<Decoded> {
-        self.slots.get(slot).copied()
-    }
-
-    /// Remember a complete decode of the bytes `span` holds at `base`, and
-    /// say which slot has it — or `None` for one the memo does not keep.
-    /// Out of line: this is the miss.
+    /// Capture the key as the decoder pulls each byte. A second read of
+    /// RAM after decoding could remember the old instruction under new
+    /// bytes written by a sibling core. Only complete encodings up to the
+    /// architectural limit enter the memo.
     #[inline(never)]
-    fn insert(
+    fn decode(
         &mut self,
         lin: u64,
-        fields: &Fields,
-        last: u8,
-        span: &DirectSpan,
-        base: u64,
+        map: isa::Gen,
+        bits: Bits,
+        mut read: impl FnMut(u64) -> Option<u8>,
     ) -> Option<usize> {
-        let len = u64::from(fields.len);
-        if fields.truncated || len == 0 || len > Self::MAX_LEN as u64 {
+        let mut key = [0u8; 16];
+        let mut taken = 0usize;
+        let fields = isa::decode_stream_with(map, bits, &mut || {
+            if taken == Self::MAX_LEN {
+                return None;
+            }
+            let byte = read(taken as u64)?;
+            key[taken] = byte;
+            taken += 1;
+            Some(byte)
+        });
+        if fields.truncated || taken == 0 || taken != usize::from(fields.len) {
             return None;
         }
-        let lo = Decoded::window(span, base, len.min(8))? & Decoded::low_bytes(len);
-        let hi = if len > 8 {
-            Decoded::window(span, base + 8, len - 8)? & Decoded::low_bytes(len - 8)
-        } else {
-            0
-        };
+        let last = key[taken - 1];
+        let packed = u128::from_le_bytes(key);
+        let lo = packed as u64;
+        let hi = (packed >> 64) as u64;
         if self.slots.is_empty() {
             // An entry of length zero matches nothing.
-            let mut empty = Decoded::unkeyed(*fields);
+            let mut empty = Decoded::unkeyed(fields);
             empty.fields.len = 0;
             self.slots.resize(Self::SLOTS, empty);
         }
@@ -1002,8 +1003,8 @@ impl DecodeMemo {
             lo,
             hi,
             last,
-            fields: *fields,
-            plan: Plan::of(fields),
+            fields,
+            plan: Plan::of(&fields),
         };
         Some(index)
     }
@@ -1849,8 +1850,8 @@ impl<'a> Exec<'a> {
     ///
     /// Returns the clocks charged — zero only when the CPU is halted with
     /// nothing pending, which the caller must notice rather than spin on.
-    pub(super) fn step(&mut self) -> u64 {
-        let used = self.step_unobserved();
+    pub(super) fn step(&mut self, memo: &mut DecodeMemo) -> u64 {
+        let used = self.step_unobserved(memo);
         // An observer that asked the core to stop gets its exit here, where
         // the instruction is complete whichever way it left.
         if self.observe.is_some() {
@@ -1862,7 +1863,7 @@ impl<'a> Exec<'a> {
     /// [`Exec::step`], short of raising the exit an access observer asked
     /// for.
     #[inline(always)]
-    fn step_unobserved(&mut self) -> u64 {
+    fn step_unobserved(&mut self, memo: &mut DecodeMemo) -> u64 {
         if self.state.reset_pending {
             self.reset_sequence();
             return self.used;
@@ -1960,7 +1961,7 @@ impl<'a> Exec<'a> {
         // that sets it does not trap on itself.
         let trap = self.flag(flags::TF) && !shadow;
         self.state.int_shadow = false;
-        if let Err(fault) = self.instruction() {
+        if let Err(fault) = self.instruction(memo) {
             // A stop an observer asked for is dropped with the instruction
             // that did not complete (`core::exec::observe::Verdict::Stop`).
             if self.observe.is_some() {
@@ -3798,18 +3799,15 @@ impl<'a> Exec<'a> {
         self.charge(decoded.plan.clocks);
     }
 
-    fn instruction(&mut self) -> Ex<()> {
+    fn instruction(&mut self, memo: &mut DecodeMemo) -> Ex<()> {
         self.start_ip = self.state.regs.rip;
         self.insn_len = 0;
         let map = self.variant().map();
         let bits = self.code_bits();
-        // One copy of the decode, out of the memo where the in-page fetch
-        // found or put it there, and everything below works from that copy:
-        // the instruction is about to borrow the whole core.
-        let decoded = match self
-            .decode_in_page(map, bits)
-            .and_then(|slot| self.state.decoded.get(slot))
-        {
+        // The memo is borrowed separately from the execution state.
+        // The common path can use its fields in place through execution.
+        let slow;
+        let decoded = match self.decode_in_page(map, bits, memo) {
             Some(decoded) => {
                 // The in-page fetch cannot fault. Of the registers it
                 // advances only RIP, and the memo admits at most 15 bytes.
@@ -3818,7 +3816,7 @@ impl<'a> Exec<'a> {
                     #[cfg(debug_assertions)]
                     let before = self.state.regs;
                     let plan = decoded.plan;
-                    self.begin_decoded(&decoded);
+                    self.begin_decoded(decoded);
                     let result = self.execute_integer(&decoded.fields, plan);
                     if result.is_err() {
                         self.entry = self.state.regs;
@@ -3838,7 +3836,8 @@ impl<'a> Exec<'a> {
                 self.entry = self.state.regs;
                 // A byte fetch can fault before we know the opcode.
                 self.fill_queue()?;
-                Decoded::unkeyed(self.decode_by_byte(map, bits)?)
+                slow = Decoded::unkeyed(self.decode_by_byte(map, bits)?);
+                &slow
             }
         };
         let fields = &decoded.fields;
@@ -3849,7 +3848,7 @@ impl<'a> Exec<'a> {
             self.insn_len = fields.len;
             return Err(Fault::gp(0));
         }
-        self.begin_decoded(&decoded);
+        self.begin_decoded(decoded);
         // `LOCK#` asserted: hold the space's bus lock across the whole
         // instruction, so that its read and its write are one indivisible
         // transaction to every other master on the space. Here rather than
@@ -3979,7 +3978,12 @@ impl<'a> Exec<'a> {
     /// the general path — which fetches the first page's bytes exactly as it
     /// would have, since nothing here was committed.
     #[inline]
-    fn decode_in_page(&mut self, map: isa::Gen, bits: Bits) -> Option<usize> {
+    fn decode_in_page<'d>(
+        &mut self,
+        map: isa::Gen,
+        bits: Bits,
+        memo: &'d mut DecodeMemo,
+    ) -> Option<&'d Decoded> {
         if self.legacy() || self.state.queue.len() != 0 {
             // The 8086's fetches are bus cycles through a visible queue.
             return None;
@@ -4020,48 +4024,30 @@ impl<'a> Exec<'a> {
         // The memo first: the same bytes at the same width decode to the same
         // thing ([`DecodeMemo`]). Every byte of the instruction is still read
         // from the store, so what is compared is what would have been decoded.
-        let slot = match self.state.decoded.lookup(lin, bits, run, span, base) {
+        let slot = match memo.lookup(lin, bits, run, span, base) {
             Some(slot) => {
-                debug_assert_eq!(
-                    self.state.decoded.get(slot).map(|d| (d.fields, d.plan)),
-                    {
-                        let mut at = 0u64;
-                        let fresh = isa::decode_stream_with(map, bits, &mut || {
-                            let byte = span.read_u8(base + at)?;
-                            at += 1;
-                            Some(byte)
-                        });
-                        Some((fresh, Plan::of(&fresh)))
-                    },
-                    "a remembered decode is not the decode of the same bytes"
-                );
+                // Check the matched bytes. The live page could already
+                // hold a different instruction since the comparison.
+                #[cfg(debug_assertions)]
+                {
+                    let d = memo.slots.get(slot)?;
+                    let key = (u128::from(d.lo) | (u128::from(d.hi) << 64)).to_le_bytes();
+                    let mut bytes = key[..usize::from(d.fields.len)].iter().copied();
+                    let fresh = isa::decode_stream_with(map, bits, &mut || bytes.next());
+                    debug_assert_eq!((d.fields, d.plan), (fresh, Plan::of(&fresh)));
+                }
                 slot
             }
-            None => {
-                let mut taken = 0u64;
-                let mut last = 0u8;
-                let fields = isa::decode_stream_with(map, bits, &mut || {
-                    if taken >= run {
-                        return None;
-                    }
-                    let byte = span.read_u8(base + taken)?;
-                    taken += 1;
-                    last = byte;
-                    Some(byte)
-                });
-                if fields.truncated {
-                    return None;
+            None => memo.decode(lin, map, bits, |at| {
+                if at < run {
+                    span.read_u8(base + at)
+                } else {
+                    None
                 }
-                // An encoding the memo does not keep — one past the fifteen
-                // bytes an instruction may have — is declined here, with
-                // nothing changed, and the general path raises its fault.
-                self.state.decoded.insert(lin, &fields, last, span, base)?
-            }
+            })?,
         };
-        let (taken, last) = {
-            let decoded = self.state.decoded.slots.get(slot)?;
-            (u64::from(decoded.fields.len), decoded.last)
-        };
+        let decoded = memo.slots.get(slot)?;
+        let (taken, last) = (u64::from(decoded.fields.len), decoded.last);
         // `taken` is at most a page, so neither product below can overflow.
         self.charge(self.variant().bus_clocks() * taken as u32);
         self.state.open_bus = last;
@@ -4072,7 +4058,7 @@ impl<'a> Exec<'a> {
         } else {
             (rip & !0xffff_ffff) | u64::from((rip as u32).wrapping_add(taken as u32))
         };
-        Some(slot)
+        Some(decoded)
     }
 
     /// Whether this instruction asserts `LOCK#`.
