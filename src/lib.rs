@@ -3051,6 +3051,9 @@ struct Session {
     /// count to return. Neither guest state nor configuration — not saved,
     /// and replaced by the next stop if nobody takes it.
     access_stop: Option<Exit>,
+    /// Saved (NMI, INIT) edges to reinstate once the wires have settled.
+    /// RESET is folded into State::reset_pending by save.
+    restored_latches: Option<(bool, bool)>,
 }
 
 /// An Intel 8086 or 8088 core.
@@ -3135,6 +3138,7 @@ impl X86 {
                     host: HostExits::default(),
                     observe: None,
                     access_stop: None,
+                    restored_latches: None,
                 },
             ),
             pins: sync::Mutex::new(Vec::new()),
@@ -4108,6 +4112,7 @@ impl X86 {
             host,
             observe,
             access_stop: _,
+            restored_latches: _,
         } = &mut *session;
         // Before the space is asked for, so a pulse on a core with no address
         // space yet is still folded into its state rather than left latched.
@@ -4224,6 +4229,7 @@ impl X86 {
                 host,
                 observe,
                 access_stop: _,
+                restored_latches: _,
             } = &mut *session;
             let Some(memory) = memory.clone() else {
                 return (0, None, remaining);
@@ -5877,12 +5883,28 @@ impl Device for X86 {
         // The counter source is wiring and stays plugged in (`crate::tsc`).
         state.rewire(&mut session.state);
         session.state = state;
+        session.restored_latches = Some((nmi_latch, init_latch));
         drop(session);
+        // Any reset pending when saved is already in the restored
+        // processor state. A pin request from the discarded run is stale.
+        self.lines.reset.store(false, Ordering::Release);
         self.lines.restore((intr, nmi_level, nmi_latch, vector));
         self.lines.set_a20(a20);
         self.lines
             .restore_startup(init_pin, init_peer, init_latch, startup);
         Ok(())
+    }
+
+    fn after_load(&self) {
+        // Replaying multiple drivers one at a time can transiently
+        // assert NMI or INIT. Even a steady high RESET requests a reset
+        // when announced again. Retain the final pin levels and replace
+        // just the pending pulses with those from the checkpoint.
+        if let Some((nmi, init)) = self.session.lock().restored_latches.take() {
+            self.lines.reset.store(false, Ordering::Release);
+            self.lines.nmi_latch.store(nmi, Ordering::Release);
+            self.lines.init_latch.store(init, Ordering::Release);
+        }
     }
 }
 

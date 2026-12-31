@@ -13275,6 +13275,61 @@ mod multiprocessor {
     }
 
     #[test]
+    fn snapshot_replaces_pending_pin_pulses_even_during_wire_replay() {
+        for pending in [false, true] {
+            let pc = pc386();
+            pc.start_protected();
+            let cpu = &pc.cpu;
+            let pulse = || {
+                cpu.lines.request_reset();
+                cpu.set_nmi(true);
+                cpu.set_nmi(false);
+                cpu.lines.set_init_pin(true);
+                cpu.lines.set_init_pin(false);
+            };
+            let snapshot = || {
+                let mut shape = MachineShape::new();
+                shape.add_device("/cpu0", "cpu.x86").unwrap();
+                let mut writer = StateWriter::new(shape);
+                let mut chunk = writer
+                    .chunk("/cpu0", "cpu.x86", crate::CLASS.version)
+                    .unwrap();
+                cpu.save(&mut chunk).unwrap();
+                writer.to_vec().unwrap()
+            };
+            if pending {
+                pulse();
+            }
+            let saved = snapshot();
+            let reader = StateReader::new(&saved).unwrap();
+            let (_, _, data) = reader.load_raw("/cpu0").unwrap();
+            // Old pin state belongs to the discarded run. The saved
+            // RESET, if any, is in the execution state, not on the pin.
+            pulse();
+            let mut chunk = ChunkReader::new(data);
+            cpu.load(&mut chunk).unwrap();
+            chunk.end().unwrap();
+            assert!(!cpu.reset_requested());
+            assert_eq!(cpu.reset_pending(), pending);
+            assert_eq!(cpu.nmi_pending(), pending);
+            assert_eq!(cpu.init_requested(), pending);
+
+            // One driver announces high, then the inputs settle low.
+            pulse();
+            cpu.after_load();
+            assert!(!cpu.reset_requested());
+            assert_eq!(cpu.reset_pending(), pending);
+            assert_eq!(cpu.nmi_pending(), pending);
+            assert_eq!(cpu.init_requested(), pending);
+            assert_eq!(snapshot(), saved);
+            // Subsequent edges belong to the restored run.
+            pulse();
+            cpu.after_load();
+            assert!(cpu.reset_requested() && cpu.nmi_pending() && cpu.init_requested());
+        }
+    }
+
+    #[test]
     fn the_multiprocessor_state_round_trips_through_a_snapshot() {
         let pc = pc386();
         pc.start_protected();
