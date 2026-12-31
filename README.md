@@ -77,17 +77,22 @@ To isolate a row, add `--only long64/alu-loop` or `--only paged32/memcpy`.
 For Callgrind, count instructions inside `X86::run_budget` and include the
 warm-up when dividing by guest instructions. On x86-64, one million guest
 instructions and one repetition plus the warm-up gave these counts with
-the aligned fetch check and cached integer operand selection. The last
-column includes inlining the operand read and masking register values
-to the requested width.
+the aligned fetch check, cached integer operand selection, narrower
+register reads and deferred register snapshots.
 
-| Workload | Previous | Fetch and operand cache | Plus register reads |
-| --- | ---: | ---: | ---: |
-| `long64/alu-loop` | 755 | 641 | 588 |
-| `long64/call-ret` | 812 | 783 | 781 |
-| `long64/load-heavy` | 849 | 765 | 755 |
-| `paged32/memcpy` | 779 | 687 | 650 |
-| `prot32/branchy` | 668 | 582 | 551 |
+| Workload | Previous | Fetch and operand cache | Plus register reads | Plus deferred snapshots |
+| --- | ---: | ---: | ---: | ---: |
+| `long64/alu-loop` | 755 | 641 | 588 | 562 |
+| `long64/call-ret` | 812 | 783 | 781 | 778 |
+| `long64/load-heavy` | 849 | 765 | 755 | 732 |
+| `paged32/memcpy` | 779 | 687 | 650 | 625 |
+| `prot32/branchy` | 668 | 582 | 551 | 527 |
+
+Ordinary in-page integer instructions save the instruction pointer,
+stack pointer and flags. On a fault the interpreter reconstructs the
+remaining register image from unchanged registers. A byte-at-a-time
+fetch, locked operation or instruction with more complex restart
+semantics still takes the full snapshot up front.
 
 The cache compares instruction bytes on every hit. It remembers the
 register numbers and addressing form. Values, effective addresses,

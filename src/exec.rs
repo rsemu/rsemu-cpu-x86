@@ -673,6 +673,9 @@ struct Plan {
     /// the encoding is not an x87 escape opcode, not VEX, and not an x87, MMX
     /// or SSE operation — the five families it routes elsewhere first.
     integer: bool,
+    /// A fault can only find RIP, RSP and EFLAGS changed. Only these
+    /// need saving on entry, the rest can be copied on fault.
+    late_entry: bool,
     /// Resolved once for ordinary integer arithmetic, tests and moves.
     dst: Operand,
     src: Operand,
@@ -709,18 +712,50 @@ impl Plan {
         } else {
             EaKind::None
         };
+        let dst = Operand::of(f, insn.dst);
+        let src = Operand::of(f, insn.src);
+        let locks = Exec::locks_the_bus(f);
+        let integer =
+            !(escape || f.is_vex() || insn.op.is_x87() || insn.is_mmx() || insn.op.is_simd());
+        // The simple integer operations only write a general register
+        // after the last check that can fault. A memory ALU destination
+        // can still fault after changing flags, and a near call or return
+        // can fault after moving the stack pointer. Keep those two values
+        // alongside the starting IP. System and segment moves, locked
+        // retries and multi-register operations keep the full image.
+        let late_entry = integer
+            && !locks
+            && match insn.op {
+                Op::MOV => !matches!(dst, Operand::Other(_)) && !matches!(src, Operand::Other(_)),
+                Op::ADD
+                | Op::ADC
+                | Op::SUB
+                | Op::SBB
+                | Op::AND
+                | Op::OR
+                | Op::XOR
+                | Op::INC
+                | Op::DEC
+                | Op::NOT
+                | Op::NEG
+                | Op::CMP
+                | Op::TEST
+                | Op::JMP
+                | Op::JCXZ
+                | Op::NOP
+                | Op::CALL
+                | Op::RET => true,
+                op => op.is_conditional_jump(),
+            };
         Plan {
             size: Exec::width(f),
-            dst: Operand::of(f, insn.dst),
-            src: Operand::of(f, insn.src),
+            dst,
+            src,
+            late_entry,
             clocks: insn.op.clocks(),
             ea,
-            locks: Exec::locks_the_bus(f),
-            integer: !(escape
-                || f.is_vex()
-                || insn.op.is_x87()
-                || insn.is_mmx()
-                || insn.op.is_simd()),
+            locks,
+            integer,
         }
     }
 }
@@ -1381,8 +1416,8 @@ impl<'a> Exec<'a> {
     ///   which is what the published position and the time-stamp counter are
     ///   measured with.
     /// * [`Exec::entry`] and [`Exec::start_ip`] are written by every path
-    ///   that goes on to read them, before it does: [`Exec::instruction`] at
-    ///   its top, and the interrupt paths of [`Exec::step`] before they
+    ///   that goes on to read them, before it does: [`Exec::instruction`]
+    ///   before a fault is returned, and the interrupt paths before they
     ///   deliver. Copying the register file here as well would be the second
     ///   copy per instruction `new` used to make.
     /// * [`Exec::wrote`]'s entries past [`Exec::wrote_n`] are never read.
@@ -3756,11 +3791,16 @@ impl<'a> Exec<'a> {
     // Decode
     // -----------------------------------------------------------------
 
+    #[inline]
+    fn begin_decoded(&mut self, decoded: &Decoded) {
+        self.insn_len = decoded.fields.len;
+        self.prepare_ea(&decoded.fields, decoded.plan.ea);
+        self.charge(decoded.plan.clocks);
+    }
+
     fn instruction(&mut self) -> Ex<()> {
-        self.entry = self.state.regs;
         self.start_ip = self.state.regs.rip;
         self.insn_len = 0;
-        self.fill_queue()?;
         let map = self.variant().map();
         let bits = self.code_bits();
         // One copy of the decode, out of the memo where the in-page fetch
@@ -3770,19 +3810,46 @@ impl<'a> Exec<'a> {
             .decode_in_page(map, bits)
             .and_then(|slot| self.state.decoded.get(slot))
         {
-            Some(decoded) => decoded,
-            None => Decoded::unkeyed(self.decode_by_byte(map, bits)?),
+            Some(decoded) => {
+                // The in-page fetch cannot fault. Of the registers it
+                // advances only RIP, and the memo admits at most 15 bytes.
+                if decoded.plan.late_entry {
+                    let (rsp, eflags) = (self.state.regs.rsp, self.state.regs.eflags);
+                    #[cfg(debug_assertions)]
+                    let before = self.state.regs;
+                    let plan = decoded.plan;
+                    self.begin_decoded(&decoded);
+                    let result = self.execute_integer(&decoded.fields, plan);
+                    if result.is_err() {
+                        self.entry = self.state.regs;
+                        self.entry.rsp = rsp;
+                        self.entry.eflags = eflags;
+                        #[cfg(debug_assertions)]
+                        debug_assert_eq!(self.entry, before);
+                        self.entry.rip = self.start_ip;
+                    }
+                    return result;
+                }
+                self.entry = self.state.regs;
+                self.entry.rip = self.start_ip;
+                decoded
+            }
+            None => {
+                self.entry = self.state.regs;
+                // A byte fetch can fault before we know the opcode.
+                self.fill_queue()?;
+                Decoded::unkeyed(self.decode_by_byte(map, bits)?)
+            }
         };
         let fields = &decoded.fields;
         let plan = decoded.plan;
-        self.insn_len = fields.len;
         // An instruction longer than fifteen bytes is not an instruction: the
         // 386 raises #GP rather than executing an arbitrarily long prefix run.
         if !self.legacy() && fields.len > 15 {
+            self.insn_len = fields.len;
             return Err(Fault::gp(0));
         }
-        self.prepare_ea(fields, plan.ea);
-        self.charge(plan.clocks);
+        self.begin_decoded(&decoded);
         // `LOCK#` asserted: hold the space's bus lock across the whole
         // instruction, so that its read and its write are one indivisible
         // transaction to every other master on the space. Here rather than

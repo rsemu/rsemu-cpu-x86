@@ -96,6 +96,57 @@ fn reach_64(pc: &Pc) {
     panic!("never reached 64-bit mode");
 }
 
+/// A successful instruction and a fault in one interpreter borrow. The
+/// restart image must include the first instruction's effects and none of
+/// the second's, on both a cold decode and a memo hit.
+#[test]
+fn integer_faults_restore_only_the_faulting_instruction() {
+    let bad = 1u64 << 63;
+    for (code, address, vector) in [
+        (&[0x48, 0x8b, 0x08][..], 0x80_0000, PF), // mov rcx, [rax]
+        (&[0x48, 0x89, 0x08], 0x80_0000, PF),     // mov [rax], rcx
+        (&[0x48, 0x03, 0x08], bad, GP),           // add rcx, [rax]
+        (&[0x48, 0x01, 0x08], 0x20_0000, PF),     // add [rax], rcx
+        (&[0xff, 0xd0], bad, GP),                 // call rax
+        (&[0xc3], 0, GP),                         // ret
+        (&[0xff, 0xe0], bad, GP),                 // jmp rax
+    ] {
+        let mut block = alloc::vec![0x41, 0xbb, 0x78, 0x56, 0x34, 0x12]; // mov r11d, imm
+        let ip = la::CODE64 + block.len() as u64;
+        block.extend_from_slice(code);
+        let pc = long64(Features::X86_64, Engine::Interp, &block);
+        reach_64(&pc);
+        // Make the second large page read-only, so ADD updates its
+        // flags before the store faults. Keep the stack writable.
+        pc.write64(la::PD + 8, pc.read64(la::PD + 8) & !2);
+        let mut sys = pc.cpu.sys();
+        sys.cr0 |= cr0::WP;
+        pc.cpu.set_sys(sys);
+        pc.cpu.set_exit_mask(ExitMask::NONE.with(ExitReason::FAULT));
+        let mut regs = pc.regs();
+        regs.rax = address;
+        regs.rcx = 1;
+        regs.rsp = la::MARK;
+        regs.eflags |= flags::CF | flags::ZF;
+        pc.write64(regs.rsp, bad);
+        let mut expected = regs;
+        expected.r[3] = 0x1234_5678;
+        expected.rip = ip;
+        for _ in 0..2 {
+            pc.cpu.set_regs(regs);
+            let fault = exit(&pc, 1000).expect("fault exit");
+            assert_eq!(fault.reason, ExitReason::FAULT, "{code:x?}");
+            assert_eq!(
+                FaultDetail::from_detail(fault.detail).vector,
+                vector as u8,
+                "{code:x?}"
+            );
+            assert_eq!((fault.pc, fault.len), (ip, code.len() as u8));
+            assert_eq!(pc.regs(), expected, "{code:x?}");
+        }
+    }
+}
+
 #[test]
 fn invalid_lock_and_simd_prefixes_fault_before_any_effect_at_cpl3() {
     let pc = long64(Features::X86_64_V3, Engine::Interp, &[]);
