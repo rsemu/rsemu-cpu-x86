@@ -63,6 +63,24 @@ the local dependencies. Each checkout has its own Git history.
 See [the project guidelines](https://github.com/rsemu/rsemu/blob/master/CLAUDE.md)
 for design rules, source provenance and commit conventions.
 
+## Comparing execution engines
+
+Use the same 15 loops to compare the interpreter, portable JIT and host
+JIT in 32-bit protected mode, with legacy paging and in long mode.
+
+```sh
+cargo bench --all-features --bench x86_dispatch -- --compare --insns 1000000 --reps 5
+cargo bench --all-features --bench x86_dispatch -- --compare --only paged32/load-heavy --budget 500
+```
+
+The reference steps exactly the requested instruction count. Each engine
+runs for that many guest clocks in quanta of up to `--budget` ticks
+(default 10,000). The harness checks registers, system state, cycles and
+all RAM on every run, including warm-up. It times only the budget loop.
+The last five columns count instructions retired in blocks, interpreted
+instructions, executions of compiled blocks, inline loads and inline
+stores. A zero compiled count can indicate fallback to the portable JIT.
+
 ## Measuring the interpreter
 
 Run the budgeted interpreter workloads with paging off, with legacy

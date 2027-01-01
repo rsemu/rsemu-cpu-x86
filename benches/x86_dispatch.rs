@@ -175,7 +175,9 @@
 //! ```
 //!
 //! `--interp` prints a different table — the interpreter alone, in three
-//! worlds — and is described at `interpreter_table`.
+//! worlds — and is described at `interpreter_table`. `--compare` runs all three
+//! production engines on those same rows with an exact clock budget. Use
+//! `--budget N` to vary the scheduler quantum in that comparison.
 //!
 //! What a wired local APIC costs an instruction is `rsemu-dev-pc`'s
 //! `x86_apic_dispatch`, since that crate owns the APIC and depends on this
@@ -201,6 +203,10 @@ use rsemu_jit::{
 
 fn main() {
     let args = Args::parse(std::env::args().skip(1));
+    if args.compare {
+        compare_table(&args);
+        return;
+    }
     if args.interp {
         interpreter_table(&args);
         return;
@@ -316,20 +322,7 @@ fn interpreter_table(args: &Args) {
         "{:<22} {:>28} {:>28}",
         "world/workload", "step, Mi/s", "run_budget(10000), Mi/s"
     );
-    let mut rows: Vec<(String, Case)> = Vec::new();
-    for w in workloads() {
-        rows.push((format!("prot32/{}", w.name), w.case.clone()));
-    }
-    for w in workloads() {
-        rows.push((format!("paged32/{}", w.name), w.case.paged()));
-    }
-    for w in workloads64() {
-        rows.push((format!("long64/{}", w.name), w.case));
-    }
-    for (name, case) in rows {
-        if args.only.as_ref().is_some_and(|only| !name.contains(only)) {
-            continue;
-        }
+    for (name, case) in cases(args) {
         let w = Workload { name: "", case };
         let step = args.path.step().then(|| {
             let took = spread(args.reps, || run_interpreter(&w, args.insns));
@@ -348,6 +341,92 @@ fn interpreter_table(args: &Args) {
             step.unwrap_or_else(|| "-".to_string()),
             budget.unwrap_or_else(|| "-".to_string())
         );
+    }
+}
+
+fn cases(args: &Args) -> Vec<(String, Case)> {
+    let mut rows: Vec<(String, Case)> = Vec::new();
+    for w in workloads() {
+        rows.push((format!("prot32/{}", w.name), w.case.clone()));
+    }
+    for w in workloads() {
+        rows.push((format!("paged32/{}", w.name), w.case.paged()));
+    }
+    for w in workloads64() {
+        rows.push((format!("long64/{}", w.name), w.case));
+    }
+    if let Some(only) = &args.only {
+        rows.retain(|(name, _)| name.contains(only));
+        assert!(!rows.is_empty(), "no x86 workload matches {only:?}");
+    }
+    rows
+}
+
+/// Use the exact clocks for the requested number of steps. Leave calibration,
+/// machine construction, counters and comparisons out of each timed region.
+fn compare_table(args: &Args) {
+    use rsemu_cpu_x86::Engine;
+
+    println!(
+        "x86 run_budget, {} instructions, {} ticks per quantum, {} repetitions",
+        args.insns, args.budget, args.reps
+    );
+    println!(
+        "{:<22} {:<10} {:>24} {:>12} {:>12} {:>12} {:>12} {:>12}",
+        "world/workload",
+        "engine",
+        "Mi/s (min–max)",
+        "retired",
+        "interpreted",
+        "compiled",
+        "fast loads",
+        "fast stores"
+    );
+    for (name, case) in cases(args) {
+        let (space, ram) = differential::machine(&case);
+        let reference = differential::oracle(&case, space);
+        let mut clocks = 0u64;
+        for _ in 0..args.insns {
+            let used = reference.step();
+            assert_ne!(used, 0, "{name}: reference stopped");
+            clocks = clocks.checked_add(used).expect("clock count overflow");
+        }
+        let mut expected = vec![0; case.ram_size() as usize];
+        ram.read_at(0, &mut expected).unwrap();
+        let mut bytes = vec![0; expected.len()];
+        for (label, engine) in [
+            ("interp", Engine::Interp),
+            ("jit", Engine::Jit),
+            ("jit-host", Engine::JitHost),
+        ] {
+            let mut counters = None;
+            let measured = spread(args.reps, || {
+                let (space, ram) = differential::machine(&case);
+                let cpu = differential::oracle(&case, space).with_engine(engine);
+                let took = time_core(&cpu, clocks, args.budget);
+                assert_eq!(reference.cycles(), cpu.cycles(), "{name} {label}: cycles");
+                assert_eq!(reference.regs(), cpu.regs(), "{name} {label}: registers");
+                assert_eq!(reference.sys(), cpu.sys(), "{name} {label}: system state");
+                ram.read_at(0, &mut bytes).unwrap();
+                assert!(bytes == expected, "{name} {label}: memory");
+                counters = cpu.jit_stats();
+                took
+            });
+            let (retired, interpreted, compiled, loads, stores) =
+                counters.map_or((0, args.insns, 0, 0, 0), |c| {
+                    (
+                        c.retired,
+                        c.interpreted,
+                        c.compiled,
+                        c.fast_loads,
+                        c.fast_stores,
+                    )
+                });
+            println!(
+                "{name:<22} {label:<10} {:>24} {retired:>12} {interpreted:>12} {compiled:>12} {loads:>12} {stores:>12}",
+                spread_mips(args.insns, measured)
+            );
+        }
     }
 }
 
@@ -541,20 +620,25 @@ fn quantum(reps: usize, insns: u64) {
 fn run_core(w: &Workload, insns: u64, engine: rsemu_cpu_x86::Engine, budget: u64) -> Duration {
     let (space, _ram) = differential::machine(&w.case);
     let cpu = differential::oracle(&w.case, space).with_engine(engine);
-    let start = Instant::now();
-    let mut left = insns;
-    while left > 0 {
-        let ticks = budget.min(left);
-        cpu.run_budget(ticks);
-        left -= ticks;
-    }
-    let took = start.elapsed();
+    let took = time_core(&cpu, insns, budget);
     assert!(
         !cpu.is_halted(),
         "{}: the guest trapped under {engine:?}",
         w.name
     );
     took
+}
+
+fn time_core(cpu: &rsemu_cpu_x86::X86, clocks: u64, budget: u64) -> Duration {
+    let start = Instant::now();
+    let mut left = clocks;
+    while left > 0 {
+        let ticks = budget.min(left);
+        let used = cpu.run_budget(ticks);
+        assert_eq!(used, ticks, "unexpected early exit");
+        left -= used;
+    }
+    start.elapsed()
 }
 
 /// Millions of guest instructions per second, as a string.
@@ -1072,7 +1156,9 @@ struct Args {
     reps: usize,
     /// Print [`interpreter_table`] and nothing else.
     interp: bool,
-    /// With `--interp`, keep only the rows whose name contains this.
+    compare: bool,
+    budget: u64,
+    /// With `--interp` or `--compare`, keep only the rows whose name contains this.
     only: Option<String>,
     /// With `--interp`, which column to run.
     path: Path,
@@ -1084,35 +1170,69 @@ impl Args {
             insns: 5_000_000,
             reps: 3,
             interp: false,
+            compare: false,
+            budget: 10_000,
             only: None,
             path: Path::Both,
         };
-        let mut args = args.peekable();
+        let mut args = args;
+        let mut budget_set = false;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--insns" => {
-                    if let Some(v) = args.next().and_then(|v| v.parse().ok()) {
-                        out.insns = v;
-                    }
+                    out.insns = args
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .expect("--insns needs an instruction count")
                 }
                 "--reps" => {
-                    if let Some(v) = args.next().and_then(|v| v.parse().ok()) {
-                        out.reps = v;
-                    }
+                    out.reps = args
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .expect("--reps needs a repetition count")
                 }
                 "--smoke" => out.insns = 20_000,
                 "--interp" => out.interp = true,
-                "--only" => out.only = args.next(),
+                "--compare" => out.compare = true,
+                "--budget" => {
+                    budget_set = true;
+                    out.budget = args
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .expect("--budget needs a tick count");
+                }
+                "--only" => out.only = Some(args.next().expect("--only needs a workload name")),
                 "--path" => {
                     out.path = match args.next().as_deref() {
                         Some("step") => Path::Step,
                         Some("budget") => Path::Budget,
-                        _ => Path::Both,
+                        _ => panic!("--path must be step or budget"),
                     };
                 }
-                _ => {}
+                "--bench" => {}
+                "--help" | "-h" => {
+                    println!(
+                        "x86_dispatch [--interp [--path step|budget] | --compare [--budget N]] [--only NAME] [--insns N] [--reps N] [--smoke]"
+                    );
+                    std::process::exit(0);
+                }
+                _ => panic!("unknown option {arg:?}"),
             }
         }
+        assert!(
+            out.insns > 0 && out.reps > 0 && out.budget > 0,
+            "counts must be positive"
+        );
+        assert!(!(out.compare && out.interp), "choose --compare or --interp");
+        assert!(out.compare || !budget_set, "--budget requires --compare");
+        assert!(
+            out.interp || out.path == Path::Both,
+            "--path requires --interp"
+        );
+        assert!(
+            out.interp || out.compare || out.only.is_none(),
+            "--only requires --interp or --compare"
+        );
         out
     }
 }
