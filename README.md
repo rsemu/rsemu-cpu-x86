@@ -65,13 +65,19 @@ for design rules, source provenance and commit conventions.
 
 ## Comparing execution engines
 
-Use the same 15 loops to compare the interpreter, portable JIT and host
+Use the 15 interpreter loops to compare the interpreter, portable JIT and host
 JIT in 32-bit protected mode, with legacy paging and in long mode.
 
 ```sh
 cargo bench --all-features --bench x86_dispatch -- --compare --insns 1000000 --reps 5
 cargo bench --all-features --bench x86_dispatch -- --compare --only paged32/load-heavy --budget 500
 ```
+
+Two additional `flat32` rows use a zero-based, writable DS covering
+4 GiB with paging enabled. The `paged32` rows keep the original relocated,
+limited segment. The host JIT checks the current descriptor before
+inlining data accesses, including in compatibility mode. Stack, FS and GS
+accesses in 32-bit code retain their segment checks.
 
 The reference steps exactly the requested instruction count. Each engine
 runs for that many guest clocks in quanta of up to `--budget` ticks

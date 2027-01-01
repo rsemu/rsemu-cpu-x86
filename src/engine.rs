@@ -358,7 +358,6 @@ use rsemu_jit::{
 use super::exec::observe::Observing;
 use super::exec::{Ex, Exec, Fault, Position, State, VEC_SS};
 use super::hostexit::HostExits;
-#[cfg(test)]
 use super::isa::seg;
 use super::lift::{
     self, ARITH_MASK, EFLAGS_REST, FLAG_BITS, FLAG_SLOTS, Flags, OPEN_BUS, Origin, RIP, SLOT_COUNT,
@@ -526,9 +525,8 @@ pub struct Stats {
     /// Compiled loads served from an **inlined** software-TLB probe, with no
     /// call back into this core's memory path.
     ///
-    /// Zero under `engine = "jit"`, on a part with `Buffers::Unified`, and in
-    /// every world `cpu::x86::lift::Lifter::flat` refuses — which is every one
-    /// below long mode. See this file's `impl FastMem`.
+    /// Zero under `engine = "jit"`, on a part with `Buffers::Unified`, and when
+    /// paging is off. Paged 32-bit blocks can inline flat DS accesses.
     pub fast_loads: u64,
     /// Compiled stores served the same way.
     pub fast_stores: u64,
@@ -1155,6 +1153,13 @@ pub(super) fn advance(
     exec.state.break_resume = None;
 
     let mut front = Lifter {
+        // Avoid the extra IR for open-bus bookkeeping where there is
+        // no native probe to pay for it. This is only a lift-time hint.
+        // A cached block must recheck DS at every plan publication.
+        implicit_ds: exec.state.tlb.has_shadow()
+            && !admitted.world.long()
+            && admitted.world.origin.paged()
+            && flat_ds(&exec),
         at: admitted,
         space: mem,
         breaks: exec.host.filter(|host| host.has_breaks()),
@@ -1450,6 +1455,7 @@ fn drain(disp: &mut Dispatcher, bound: &mut Boundary, exec: &mut Exec<'_>) {
 
 /// The x86 half of the dispatcher's contract, over a real core.
 struct Lifter<'a> {
+    implicit_ds: bool,
     /// What the current block's entry resolved to — replaced at every boundary
     /// by [`Lifter::enter`], because a chained successor is on its own page,
     /// under its own key.
@@ -1588,7 +1594,14 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
             }
             space.read(at, Width::U8, attrs).ok().map(|v| v as u8)
         };
-        let lifted = lift::lift(&self.at.world, pc, &mut src, MAX_INSNS, SHAPE, SMC, FLAGS)?;
+        let lifted = lift::lift_with_data_segment(
+            &self.at.world,
+            pc,
+            &mut src,
+            MAX_INSNS,
+            (SHAPE, SMC, FLAGS),
+            self.implicit_ds,
+        )?;
         if self.rejected.is_none()
             && let Err(e) = verify(&lifted.block)
         {
@@ -1789,9 +1802,11 @@ impl<'a, 'e> Host<'a, 'e> {
     /// A [`MemOp`] that carries a segment register is an **effective** address:
     /// `Exec::read_mem` folds the base in and checks the limit, the access
     /// rights and the present bit, and that is the whole of what x86 has above
-    /// paging. A [`MemOp`] with no segment is a **linear** address, and
-    /// `lift::Lifter::flat` emits one only in long mode and only through `CS`,
-    /// `DS`, `ES` or `SS`, whose bases are architecturally zero — so the fold it
+    /// paging. In 32-bit engine blocks a missing segment means DS. The
+    /// same checks apply to that implicit segment on every slow access.
+    ///
+    /// In long mode a [`MemOp`] without a segment is a **linear** address
+    /// through `CS`, `DS`, `ES` or `SS`, whose bases are zero. The fold it
     /// skipped was the identity and the checks it skipped do not exist
     /// (*Intel SDM* volume 3 §3.4.4).
     ///
@@ -1805,7 +1820,14 @@ impl<'a, 'e> Host<'a, 'e> {
     /// property `differential::compare` checks instruction by instruction.
     fn linear_or_segmented(&mut self, mem: &MemOp, addr: u64, value: Option<u64>) -> Ex<u64> {
         let bytes = mem.size.bytes() as u8;
-        match (mem.seg, value) {
+        // Only DS can be implicit below long mode. A shadow miss must
+        // still check the current descriptor, including a transfer whose
+        // final byte would lie above 4 GiB.
+        let segment = match mem.seg {
+            None if !self.world.long() => Some(rsemu_ir::SegId(seg::DS)),
+            other => other,
+        };
+        match (segment, value) {
             (Some(s), None) => self.exec.read_mem(s.0, addr, bytes),
             (Some(s), Some(v)) => self.exec.write_mem(s.0, addr, bytes, v).map(|()| 0),
             (None, _) if !canonical(addr) => Err(Fault::gp(0)),
@@ -1827,11 +1849,8 @@ impl<'a, 'e> Host<'a, 'e> {
     /// faulted on the second page still wrote the first, and a translation of
     /// those bytes is stale either way.
     ///
-    /// **The one place [`Smc::HostGuard`] is implemented**, and it is one
-    /// place because x86 publishes no inlined store path (see [`FastMem`]):
-    /// every store a block makes arrives through [`IrHost::store`], so there
-    /// is nothing for a code generator to emit and nothing for the two paths
-    /// to disagree about.
+    /// Stores made by the backend reach the same guard through
+    /// [`FastMem::note_fast_store`].
     fn note_writes(&mut self) {
         for i in 0..self.exec.wrote_n as usize {
             // A page, not an address: `Exec::note_write` masks before it
@@ -2092,19 +2111,25 @@ impl StoreLog for Host<'_, '_> {
     }
 }
 
-/// **x86 publishes an inlined memory path in long mode and refuses one
-/// everywhere else**, and the refusals are the interesting half.
-///
-/// A load's address on this core is an *effective* address: the segment base is
-/// added and the limit checked before anything reaches a table, which is why
-/// the frontend gives a [`MemOp`] a `SegId` and why `jit::x86`'s
-/// `Compiler::inlinable` refuses a segmented access. Nothing about that has
-/// changed. What changed is that in **long mode** the fold is the identity for
-/// `CS`, `DS`, `ES` and `SS` — bases defined to be zero, no limit, no access
-/// rights (*Intel SDM* volume 3 §3.4.4) — so `lift::Lifter::flat` emits the
-/// linear address it already computed and clears the register, and the backend
-/// inlines it with no segment logic of its own.
-///
+fn flat_ds(exec: &Exec<'_>) -> bool {
+    let ds = exec.state.sys.seg(seg::DS);
+    ds.base == 0 && ds.present() && ds.readable() && ds.writable() && ds.in_bounds(0, 1u64 << 32)
+}
+
+impl Host<'_, '_> {
+    /// Every unsegmented data access in a paged 32-bit engine block
+    /// goes through DS. Recheck its live descriptor at plan publication.
+    /// No lifted instruction can replace a segment register. The backend
+    /// only inlines aligned, single-page accesses, so the last byte of a
+    /// zero-extended 32-bit offset cannot wrap around the segment limit.
+    fn data_plan(&mut self, kind: rsemu_ir::AccessKind) -> Option<rsemu_jit::MemPlan> {
+        if !self.world.long() && !flat_ds(self.exec) {
+            return None;
+        }
+        self.exec.mem_plan(kind)
+    }
+}
+
 /// The table the probe reads is `paging::Tlb`'s shadow, written in lockstep
 /// with this core's own data buffer so that a hit here implies a hit there and
 /// the walk an inlined access skips is one that has already been charged. What
@@ -2113,10 +2138,8 @@ impl StoreLog for Host<'_, '_> {
 ///
 /// # What this refuses, said plainly
 ///
-/// * **Everything below long mode.** A 32-bit protected-mode `DS` has a real
-///   base and a real limit, both of them hidden descriptor state that a
-///   `MOV DS, ax` replaces, and a block keyed under [`Origin::Paged`] is keyed
-///   by the physical page of its bytes rather than by `World::generation`.
+/// * **All 32-bit segments except a flat, writable DS**. On a miss the
+///   ordinary segment checks still apply (see [`Host::linear_or_segmented`]).
 /// * **`FS` and `GS`, always.** Their bases come from an MSR and are live
 ///   state, which is the same objection.
 /// * **Paging off**, where nothing fills the shadow, and **the A20 gate shut**,
@@ -2130,11 +2153,11 @@ impl StoreLog for Host<'_, '_> {
 ///   cannot index in lockstep with.
 impl FastMem for Host<'_, '_> {
     fn load_plan(&mut self) -> Option<rsemu_jit::MemPlan> {
-        self.exec.mem_plan(rsemu_ir::AccessKind::Load)
+        self.data_plan(rsemu_ir::AccessKind::Load)
     }
 
     fn store_plan(&mut self) -> Option<rsemu_jit::MemPlan> {
-        self.exec.mem_plan(rsemu_ir::AccessKind::Store)
+        self.data_plan(rsemu_ir::AccessKind::Store)
     }
 
     /// The slot array, which is all [`IrHost::read_slot`] reads — [`OPEN_BUS`]

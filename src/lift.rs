@@ -619,6 +619,10 @@
 //! guest instructions retired in blocks — 458 per guest instruction to 340 —
 //! with `Machine::state_hash` identical at nine hundred guest seconds.
 //!
+//! The CPU engine also uses an implicit DS in paged 32-bit blocks. The
+//! current descriptor is checked when the backend requests a memory plan.
+//! The public [`lift`] entry point keeps all 32-bit segments explicit.
+//!
 //! Three things had to be settled, and each is a refusal rather than a
 //! mechanism:
 //!
@@ -1522,6 +1526,27 @@ pub fn lift<S: InsnSource>(
     smc: Smc,
     flag_policy: Flags,
 ) -> Result<Lifted> {
+    lift_with_data_segment(
+        world,
+        entry_eip,
+        src,
+        max_insns,
+        (shape, smc, flag_policy),
+        false,
+    )
+}
+
+/// The CPU engine can check DS at execution time. Only its private blocks
+/// may leave DS implicit in paged 32-bit code. Other IR consumers always
+/// receive the segment number and need no new convention.
+pub(super) fn lift_with_data_segment<S: InsnSource>(
+    world: &World,
+    entry_eip: u64,
+    src: &mut S,
+    max_insns: usize,
+    (shape, smc, flag_policy): (Shape, Smc, Flags),
+    implicit_ds: bool,
+) -> Result<Lifted> {
     if max_insns == 0 {
         return Err(Error::Unimplemented("an x86 lift of zero instructions"));
     }
@@ -1534,6 +1559,7 @@ pub fn lift<S: InsnSource>(
         ));
     }
     let mut lf = Lifter::new(world, entry_eip, shape, smc, flag_policy);
+    lf.implicit_ds = implicit_ds && world.origin.paged() && !world.long();
     let page = lf.page;
     let map = world.variant.map();
     // The program counter wraps where the mode says: `EIP` at thirty-two bits
@@ -1909,6 +1935,8 @@ struct Lifter<'a> {
     /// `Plan::one_last_access` alone, so an instruction nobody has thought
     /// about keeps the call it has always had. See `Lifter::flat`.
     flat_insn: bool,
+    /// The engine checks DS when it publishes the paged 32-bit TLB plan.
+    implicit_ds: bool,
     /// How many memory accesses the instruction being lifted has emitted.
     ///
     /// Only the first may be flat, and `Plan::one_last_access` is supposed to
@@ -1952,6 +1980,7 @@ impl<'a> Lifter<'a> {
             pc_out: None,
             static_exit: None,
             flat_insn: false,
+            implicit_ds: false,
             flat_used: 0,
             ob: None,
         }
@@ -2275,17 +2304,13 @@ impl<'a> Lifter<'a> {
     /// Whether this access may take the inlined path, and the guard it owes if
     /// it does.
     ///
-    /// Every clause is a case where a linear address and a segmented one are
-    /// the **same number**, so that handing the backend the first is not an
-    /// approximation of the second:
-    ///
-    /// * **Long mode only.** Below it a segment has a base, a limit, a present
-    ///   bit and a direction, all of them hidden descriptor state that a
-    ///   `MOV DS, ax` replaces between two instructions — and `World::of` lets
-    ///   `DS`, `ES`, `FS` and `GS` carry any of it. In long mode `CS`, `DS`,
-    ///   `ES` and `SS` are *defined* to have a base of zero and no limit
-    ///   (*Intel SDM* volume 3 §3.4.4), which `World::of` writes into
-    ///   [`World::seg_base`] without consulting the descriptor cache at all.
+    /// * In paged 32-bit engine blocks, a missing segment means DS. The
+    ///   engine checks the live descriptor before publishing a plan and
+    ///   uses ordinary DS accesses on a miss. The lift-time choice is
+    ///   only an optimization hint. The same compiled
+    ///   block can be entered under a different DS.
+    /// * In 64-bit mode the linear address already equals the offset for
+    ///   `CS`, `DS`, `ES` and `SS` (Intel SDM volume 3 §3.4.4).
     /// * **Never `FS` or `GS`.** Their bases come from an MSR and are real,
     ///   changing state: folding one in would make the block a function of the
     ///   world, and under [`Origin::Paged`] a block is keyed by the physical
@@ -2303,7 +2328,11 @@ impl<'a> Lifter<'a> {
         if !self.flat_insn || self.flat_used > 0 {
             return false;
         }
-        if !self.world.long()
+        if self.implicit_ds {
+            if sr != seg::DS {
+                return false;
+            }
+        } else if !self.world.long()
             || matches!(sr, seg::FS | seg::GS)
             || self.world.seg_base[sr as usize] != 0
         {

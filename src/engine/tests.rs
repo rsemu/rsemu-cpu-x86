@@ -633,36 +633,69 @@ fn several_generated_programs_agree_in_every_world() {
 // than over a plan nothing ever published, and that the three things an
 // inlined store walks past are paid.
 
-/// Long mode serves its memory inline, and no other world does.
-///
-/// [`BUSY_LOOP`] in each of the four worlds `World::of` accepts: two loads
-/// and two stores per pass, none of them a read-modify-write, so every one
-/// of them is a candidate. Only long mode has segment bases the frontend
-/// may drop — see `lift::Lifter::flat` — and compatibility mode is long
-/// mode's *tables* under a 32-bit code segment, which is not the same
-/// question and is refused.
+/// The differential harness normally uses a small, relocated segment.
+/// Point ECX and EDX at the same data with a flat 4 GiB descriptor.
+fn flat_data(cpu: &X86) {
+    let mut sys = cpu.sys();
+    let ds = sys.seg_mut(seg::DS);
+    let mut regs = cpu.regs();
+    regs.rcx += ds.base;
+    regs.rdx += ds.base;
+    ds.base = 0;
+    ds.limit = u32::MAX;
+    cpu.set_sys(sys);
+    cpu.set_regs(regs);
+}
+
 #[test]
-fn long_mode_serves_its_memory_inline_and_no_other_world_does() {
-    let jit = agree(&busy(2), 8_000, 8);
-    let s = jit.jit_stats().expect("statistics");
-    if HOST_COMPILES {
-        assert!(s.fast_loads > 0, "the shadow was never warm for a load");
-        assert!(s.fast_stores > 0, "the shadow was never warm for a store");
-    } else {
-        assert_eq!(
-            (s.fast_loads, s.fast_stores),
-            (0, 0),
-            "nothing generates code on this host, so nothing may be inlined"
-        );
+fn paged_worlds_serve_flat_data_inline() {
+    for world in 0..WORLDS {
+        for flat in [false, true] {
+            let jit = agree_poking(&busy(world), Engine::JitHost, 8_000, 8, |cpu, n| {
+                if flat && n == 0 {
+                    flat_data(cpu);
+                }
+            });
+            let s = jit.jit_stats().expect("statistics");
+            if HOST_COMPILES && (world == 2 || (flat && world != 0)) {
+                assert!(
+                    s.fast_loads > 0 && s.fast_stores > 0,
+                    "world {world}: {s:?}"
+                );
+            } else {
+                assert_eq!((s.fast_loads, s.fast_stores), (0, 0), "world {world}");
+            }
+        }
     }
-    for world in [0usize, 1, 3] {
-        let jit = agree(&busy(world), 8_000, 8);
-        let s = jit.jit_stats().expect("statistics");
-        assert_eq!(
-            (s.fast_loads, s.fast_stores),
-            (0, 0),
-            "world {world} has segment bases, so nothing in it may be inlined"
-        );
+}
+
+/// Keep the same program and data TLB entries while replacing just DS,
+/// as a segment load between blocks could. The descriptor has to be
+/// checked even when a previously compiled block is reused.
+#[test]
+fn a_live_descriptor_change_can_take_the_inline_data_path_away() {
+    use crate::prot::ar;
+    for world in [1, 3] {
+        for change in 0..5 {
+            for engine in [Engine::Jit, Engine::JitHost] {
+                let jit = agree_poking(&busy(world), engine, 8_000, 3, |cpu, n| match n {
+                    0 => flat_data(cpu),
+                    1 => {
+                        let mut session = cpu.session.lock();
+                        let ds = session.state.sys.seg_mut(seg::DS);
+                        match change {
+                            0 => ds.base = 4,
+                            1 => ds.limit = 0xffff,
+                            2 => ds.ar &= !ar::PRESENT,
+                            3 => ds.ar &= !ar::RW,
+                            _ => ds.ar |= ar::DC,
+                        }
+                    }
+                    _ => {}
+                });
+                assert_eq!(jit.is_halted(), change != 0);
+            }
+        }
     }
 }
 

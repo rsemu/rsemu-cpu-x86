@@ -322,7 +322,7 @@ fn interpreter_table(args: &Args) {
         "{:<22} {:>28} {:>28}",
         "world/workload", "step, Mi/s", "run_budget(10000), Mi/s"
     );
-    for (name, case) in cases(args) {
+    for (name, case, _) in cases(args) {
         let w = Workload { name: "", case };
         let step = args.path.step().then(|| {
             let took = spread(args.reps, || run_interpreter(&w, args.insns));
@@ -344,19 +344,26 @@ fn interpreter_table(args: &Args) {
     }
 }
 
-fn cases(args: &Args) -> Vec<(String, Case)> {
-    let mut rows: Vec<(String, Case)> = Vec::new();
+fn cases(args: &Args) -> Vec<(String, Case, bool)> {
+    let mut rows: Vec<(String, Case, bool)> = Vec::new();
     for w in workloads() {
-        rows.push((format!("prot32/{}", w.name), w.case.clone()));
+        rows.push((format!("prot32/{}", w.name), w.case, false));
     }
     for w in workloads() {
-        rows.push((format!("paged32/{}", w.name), w.case.paged()));
+        rows.push((format!("paged32/{}", w.name), w.case.paged(), false));
     }
     for w in workloads64() {
-        rows.push((format!("long64/{}", w.name), w.case));
+        rows.push((format!("long64/{}", w.name), w.case, false));
+    }
+    if args.compare {
+        for w in workloads_at(BASE) {
+            if matches!(w.name, "load-heavy" | "memcpy") {
+                rows.push((format!("flat32/{}", w.name), w.case.paged(), true));
+            }
+        }
     }
     if let Some(only) = &args.only {
-        rows.retain(|(name, _)| name.contains(only));
+        rows.retain(|(name, _, _)| name.contains(only));
         assert!(!rows.is_empty(), "no x86 workload matches {only:?}");
     }
     rows
@@ -382,9 +389,20 @@ fn compare_table(args: &Args) {
         "fast loads",
         "fast stores"
     );
-    for (name, case) in cases(args) {
-        let (space, ram) = differential::machine(&case);
-        let reference = differential::oracle(&case, space);
+    for (name, case, flat_ds) in cases(args) {
+        let build = |engine| {
+            let (space, ram) = differential::machine(&case);
+            let cpu = differential::oracle(&case, space).with_engine(engine);
+            if flat_ds {
+                let mut sys = cpu.sys();
+                let ds = sys.seg_mut(seg::DS);
+                ds.base = 0;
+                ds.limit = u32::MAX;
+                cpu.set_sys(sys);
+            }
+            (cpu, ram)
+        };
+        let (reference, ram) = build(Engine::Interp);
         let mut clocks = 0u64;
         for _ in 0..args.insns {
             let used = reference.step();
@@ -401,8 +419,7 @@ fn compare_table(args: &Args) {
         ] {
             let mut counters = None;
             let measured = spread(args.reps, || {
-                let (space, ram) = differential::machine(&case);
-                let cpu = differential::oracle(&case, space).with_engine(engine);
+                let (cpu, ram) = build(engine);
                 let took = time_core(&cpu, clocks, args.budget);
                 assert_eq!(reference.cycles(), cpu.cycles(), "{name} {label}: cycles");
                 assert_eq!(reference.regs(), cpu.regs(), "{name} {label}: registers");
@@ -764,10 +781,14 @@ fn jmp_back(back: i8) -> Vec<u8> {
 }
 
 fn workloads() -> Vec<Workload> {
+    workloads_at(0)
+}
+
+fn workloads_at(base: u64) -> Vec<Workload> {
     // Two windows inside the data segment, 2 KiB apart, so the copy loop's
     // pointers can be wrapped back into them with an `and` and an `or`.
-    const SRC: u32 = DATA as u32;
-    const DST: u32 = (DATA + 0x0800) as u32;
+    let src = (base + DATA) as u32;
+    let dst = src + 0x800;
 
     let mut alu = Vec::new();
     alu.extend_from_slice(&[0x01, 0xc8]); // add eax, ecx
@@ -787,8 +808,8 @@ fn workloads() -> Vec<Workload> {
     copy.extend_from_slice(&[0x47]); // inc edi
     copy.extend_from_slice(&alu_imm(4, 6, 0x7ff)); // and esi, 0x7ff
     copy.extend_from_slice(&alu_imm(4, 7, 0x7ff)); // and edi, 0x7ff
-    copy.extend_from_slice(&alu_imm(1, 6, SRC)); // or  esi, SRC
-    copy.extend_from_slice(&alu_imm(1, 7, DST)); // or  edi, DST
+    copy.extend_from_slice(&alu_imm(1, 6, src)); // or  esi, src
+    copy.extend_from_slice(&alu_imm(1, 7, dst)); // or  edi, dst
     let back = -(copy.len() as i32 + 2) as i8;
     copy.extend_from_slice(&jmp_back(back));
     copy.push(0xf4);
@@ -833,18 +854,18 @@ fn workloads() -> Vec<Workload> {
         Workload {
             name: "memcpy",
             case: Case::new(copy)
-                .with_reg(6, u64::from(SRC))
-                .with_reg(7, u64::from(DST)),
+                .with_reg(6, u64::from(src))
+                .with_reg(7, u64::from(dst)),
         },
         Workload {
             name: "load-heavy",
             // Four pointers, three of them in a different page from the first,
             // so the TLB answers about several entries rather than one.
             case: Case::new(loads)
-                .with_reg(3, DATA + 0x11)
-                .with_reg(1, DATA + 0x400)
-                .with_reg(2, DATA + 0x1000)
-                .with_reg(6, DATA + 0x1800),
+                .with_reg(3, base + DATA + 0x11)
+                .with_reg(1, base + DATA + 0x400)
+                .with_reg(2, base + DATA + 0x1000)
+                .with_reg(6, base + DATA + 0x1800),
         },
         Workload {
             name: "branchy",
