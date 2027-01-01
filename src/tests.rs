@@ -5028,6 +5028,16 @@ fn a_reset_pulsed_inside_a_run_is_taken_at_the_next_instruction() {
         );
         assert_eq!((regs.cs, regs.rip), (0xf000, 0xfff0), "{engine:?}");
         // The same instruction and the same cycle as the interpreter.
+        let fields = rsemu_core::Device::diagnostics(pc.cpu.as_ref());
+        assert_eq!(fields, rsemu_core::Device::diagnostics(pc.cpu.as_ref()));
+        assert!(fields.contains(&rsemu_core::Diagnostic::new("cycles", pc.cpu.cycles())));
+        assert!(fields.contains(&rsemu_core::Diagnostic::new(
+            "cycle_debt",
+            pc.cpu.cycle_debt()
+        )));
+        if engine == super::Engine::Interp {
+            assert!(fields.iter().all(|f| !f.name.starts_with("jit_")));
+        }
         let seen = (regs, pc.cpu.cycles(), pc.cpu.cycle_debt());
         assert_eq!(*oracle.get_or_insert(seen), seen, "{engine:?}");
         #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
@@ -5036,6 +5046,8 @@ fn a_reset_pulsed_inside_a_run_is_taken_at_the_next_instruction() {
             // interpreter with itself.
             let stats = pc.cpu.jit_stats().expect("a translating core");
             assert!(stats.retired >= 3, "{engine:?}: {stats:?}");
+            assert!(fields.contains(&rsemu_core::Diagnostic::new("jit_retired", stats.retired)));
+            assert!(fields.contains(&rsemu_core::Diagnostic::new("jit_compiled", stats.compiled)));
         }
     }
 }

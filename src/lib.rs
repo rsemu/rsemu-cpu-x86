@@ -5334,6 +5334,42 @@ pub fn migrations(migrations: &mut rsemu_core::state::Migrations) -> Result<()> 
 }
 
 impl Device for X86 {
+    fn diagnostics(&self) -> Vec<rsemu_core::Diagnostic> {
+        use rsemu_core::Diagnostic;
+        let session = self.session.lock();
+        let state = &session.state;
+        let mut fields = alloc::vec![
+            Diagnostic::new("cycles", state.cycles),
+            Diagnostic::new("cycle_debt", state.debt),
+            Diagnostic::new("halted", state.halted),
+            Diagnostic::new("shutdown", state.shutdown),
+            Diagnostic::new("wait_for_sipi", state.wait_for_sipi),
+            Diagnostic::new("bus_faults", state.faults),
+        ];
+        if state.faults != 0 {
+            fields.push(Diagnostic::new(
+                "last_bus_fault",
+                format_args!("{:#x}", state.last_fault),
+            ));
+        }
+        #[cfg(all(feature = "cpu-x86-lift", feature = "jit"))]
+        if let Some(jit) = session.jit.as_ref() {
+            let stats = jit.stats();
+            fields.extend([
+                Diagnostic::new("jit_blocks", stats.blocks),
+                Diagnostic::new("jit_compiled", stats.compiled),
+                Diagnostic::new("jit_chained", stats.chained),
+                Diagnostic::new("jit_translated", stats.translated),
+                Diagnostic::new("jit_invalidated", stats.invalidated),
+                Diagnostic::new("jit_retired", stats.retired),
+                Diagnostic::new("jit_interpreted", stats.interpreted),
+                Diagnostic::new("jit_fast_loads", stats.fast_loads),
+                Diagnostic::new("jit_fast_stores", stats.fast_stores),
+            ]);
+        }
+        fields
+    }
+
     fn class(&self) -> &'static DeviceClass {
         self.class
     }

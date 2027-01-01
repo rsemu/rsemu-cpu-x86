@@ -117,6 +117,20 @@ the same warm-up.
 | `paged32/memcpy` | 1,201.2 | 1,181.2 |
 | `prot32/branchy` | 997.7 | 975.2 |
 
+## Inspecting a running core
+
+`Machine::diagnostics()` includes the x86 cycle charge, cycle debt,
+halt, shutdown and wait-for-SIPI flags, bus fault count and, after a
+bus fault, its most recent address. Subtract `cycle_debt` from
+`cycles` to recover the elapsed CPU ticks.
+
+Once the translation engine has run, `jit_retired` and
+`jit_interpreted` count guest instructions. Compare `jit_compiled`
+with `jit_blocks` to see how often blocks ran as native code.
+`jit_fast_loads` and `jit_fast_stores` count direct memory operations
+in generated code. The `jit_` fields are host statistics and are
+excluded from guest checkpoints.
+
 ## Comparing stack frames with hardware
 
 On x86-64 Linux, run the same `ENTER` and `LEAVE` instructions on the
