@@ -177,7 +177,8 @@
 //! `--interp` prints a different table — the interpreter alone, in three
 //! worlds — and is described at `interpreter_table`. `--compare` runs all three
 //! production engines on those same rows with an exact clock budget. Use
-//! `--budget N` to vary the scheduler quantum in that comparison.
+//! `--budget N` to vary the scheduler quantum in that comparison. Add
+//! `--strings BYTES` for full-span REP transfer and comparison rates in MB/s.
 //!
 //! What a wired local APIC costs an instruction is `rsemu-dev-pc`'s
 //! `x86_apic_dispatch`, since that crate owns the APIC and depends on this
@@ -326,14 +327,14 @@ fn interpreter_table(args: &Args) {
         let w = Workload { name: "", case };
         let step = args.path.step().then(|| {
             let took = spread(args.reps, || run_interpreter(&w, args.insns));
-            spread_mips(args.insns, took)
+            spread_rate(args.insns, took)
         });
         let budget = args.path.budget().then(|| {
             let clocks = clocks_for(&w, args.insns);
             let took = spread(args.reps, || {
                 run_core(&w, clocks, rsemu_cpu_x86::Engine::Interp, 10_000)
             });
-            spread_mips(args.insns, took)
+            spread_rate(args.insns, took)
         });
         println!(
             "{:<22} {:>28} {:>28}",
@@ -344,24 +345,69 @@ fn interpreter_table(args: &Args) {
     }
 }
 
-fn cases(args: &Args) -> Vec<(String, Case, bool)> {
-    let mut rows: Vec<(String, Case, bool)> = Vec::new();
-    for w in workloads() {
-        rows.push((format!("prot32/{}", w.name), w.case, false));
-    }
-    for w in workloads() {
-        rows.push((format!("paged32/{}", w.name), w.case.paged(), false));
-    }
-    for w in workloads64() {
-        rows.push((format!("long64/{}", w.name), w.case, false));
-    }
-    if args.compare {
-        for w in workloads_at(BASE) {
-            if matches!(w.name, "load-heavy" | "memcpy") {
-                rows.push((format!("flat32/{}", w.name), w.case.paged(), true));
+/// Each five-instruction loop resets both indexes and the count. A
+/// nonzero source and a zero destination make REPNE compare and scan
+/// visit the full span, and make a missed move visible in the RAM check.
+fn string_cases(len: u32) -> Vec<(String, Case, bool)> {
+    let mut rows = Vec::new();
+    for (name, op) in [
+        ("movsb", [0xf3, 0xa4]),
+        ("stosb", [0xf3, 0xaa]),
+        ("cmpsb", [0xf2, 0xa6]),
+        ("scasb", [0xf2, 0xae]),
+    ] {
+        for long in [false, true] {
+            let mut code = Vec::new();
+            for mov in [[0x89, 0xd6], [0x89, 0xdf]] {
+                // SI from DX, DI from BX
+                if long {
+                    code.push(0x48);
+                }
+                code.extend(mov);
             }
+            code.push(0xb9); // mov ecx, len
+            code.extend(len.to_le_bytes());
+            code.extend(op);
+            code.extend(jmp_back(-((code.len() + 2) as i8)));
+            let mut case = Case::new(code)
+                .with_reg(0, 0x5a)
+                .with_reg(2, DATA)
+                .with_reg(3, DATA + 4096);
+            case.pointers = (1 << 2) | (1 << 3);
+            let (world, case) = if long {
+                ("long64", case.long())
+            } else {
+                ("paged32", case.paged())
+            };
+            rows.push((format!("{world}/{name}"), case, false));
         }
     }
+    rows
+}
+
+fn cases(args: &Args) -> Vec<(String, Case, bool)> {
+    let mut rows = if let Some(len) = args.strings {
+        string_cases(len)
+    } else {
+        let mut rows = Vec::new();
+        for w in workloads() {
+            rows.push((format!("prot32/{}", w.name), w.case, false));
+        }
+        for w in workloads() {
+            rows.push((format!("paged32/{}", w.name), w.case.paged(), false));
+        }
+        for w in workloads64() {
+            rows.push((format!("long64/{}", w.name), w.case, false));
+        }
+        if args.compare {
+            for w in workloads_at(BASE) {
+                if matches!(w.name, "load-heavy" | "memcpy") {
+                    rows.push((format!("flat32/{}", w.name), w.case.paged(), true));
+                }
+            }
+        }
+        rows
+    };
     if let Some(only) = &args.only {
         rows.retain(|(name, _, _)| name.contains(only));
         assert!(!rows.is_empty(), "no x86 workload matches {only:?}");
@@ -374,6 +420,16 @@ fn cases(args: &Args) -> Vec<(String, Case, bool)> {
 fn compare_table(args: &Args) {
     use rsemu_cpu_x86::Engine;
 
+    let (units, heading) = match args.strings {
+        Some(len) => {
+            println!("{len} bytes per REP, one REP every five instructions");
+            let bytes = (args.insns / 5)
+                .checked_mul(u64::from(len))
+                .expect("byte count overflow");
+            (bytes, "MB/s (min–max)")
+        }
+        None => (args.insns, "Mi/s (min–max)"),
+    };
     println!(
         "x86 run_budget, {} instructions, {} ticks per quantum, {} repetitions",
         args.insns, args.budget, args.reps
@@ -382,7 +438,7 @@ fn compare_table(args: &Args) {
         "{:<22} {:<10} {:>24} {:>12} {:>12} {:>12} {:>12} {:>12}",
         "world/workload",
         "engine",
-        "Mi/s (min–max)",
+        heading,
         "retired",
         "interpreted",
         "compiled",
@@ -392,6 +448,10 @@ fn compare_table(args: &Args) {
     for (name, case, flat_ds) in cases(args) {
         let build = |engine| {
             let (space, ram) = differential::machine(&case);
+            if let Some(len) = args.strings {
+                ram.fill(case.program_offset() + DATA, u64::from(len), 0x5a)
+                    .unwrap();
+            }
             let cpu = differential::oracle(&case, space).with_engine(engine);
             if flat_ds {
                 let mut sys = cpu.sys();
@@ -408,6 +468,12 @@ fn compare_table(args: &Args) {
             let used = reference.step();
             assert_ne!(used, 0, "{name}: reference stopped");
             clocks = clocks.checked_add(used).expect("clock count overflow");
+        }
+        if let Some(len) = args.strings {
+            let regs = reference.regs();
+            assert_eq!(regs.rip, BASE, "{name}: complete loop");
+            assert_eq!(regs.rcx, 0, "{name}: early REP termination");
+            assert_eq!(regs.rdi, regs.rbx + u64::from(len), "{name}: destination");
         }
         let mut expected = vec![0; case.ram_size() as usize];
         ram.read_at(0, &mut expected).unwrap();
@@ -441,7 +507,7 @@ fn compare_table(args: &Args) {
                 });
             println!(
                 "{name:<22} {label:<10} {:>24} {retired:>12} {interpreted:>12} {compiled:>12} {loads:>12} {stores:>12}",
-                spread_mips(args.insns, measured)
+                spread_rate(units, measured)
             );
         }
     }
@@ -488,8 +554,8 @@ fn spread(reps: usize, mut f: impl FnMut() -> Duration) -> (Duration, Duration, 
     (times[times.len() / 2], times[0], times[times.len() - 1])
 }
 
-fn spread_mips(insns: u64, (median, fastest, slowest): (Duration, Duration, Duration)) -> String {
-    let rate = |d: Duration| insns as f64 / d.as_secs_f64() / 1e6;
+fn spread_rate(units: u64, (median, fastest, slowest): (Duration, Duration, Duration)) -> String {
+    let rate = |d: Duration| units as f64 / d.as_secs_f64() / 1e6;
     format!(
         "{:.1} ({:.1}–{:.1})",
         rate(median),
@@ -1178,6 +1244,7 @@ struct Args {
     /// Print [`interpreter_table`] and nothing else.
     interp: bool,
     compare: bool,
+    strings: Option<u32>,
     budget: u64,
     /// With `--interp` or `--compare`, keep only the rows whose name contains this.
     only: Option<String>,
@@ -1192,15 +1259,20 @@ impl Args {
             reps: 3,
             interp: false,
             compare: false,
+            strings: None,
             budget: 10_000,
             only: None,
             path: Path::Both,
         };
         let mut args = args;
         let mut budget_set = false;
+        let mut insns_set = false;
+        let mut smoke = false;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--insns" => {
+                    insns_set = true;
+                    smoke = false;
                     out.insns = args
                         .next()
                         .and_then(|v| v.parse().ok())
@@ -1212,7 +1284,18 @@ impl Args {
                         .and_then(|v| v.parse().ok())
                         .expect("--reps needs a repetition count")
                 }
-                "--smoke" => out.insns = 20_000,
+                "--smoke" => {
+                    smoke = true;
+                    out.insns = 20_000;
+                }
+                "--strings" => {
+                    out.strings = Some(
+                        args.next()
+                            .and_then(|v| v.parse().ok())
+                            .filter(|n| (1..=4096).contains(n))
+                            .expect("--strings needs a byte count from 1 to 4096"),
+                    );
+                }
                 "--interp" => out.interp = true,
                 "--compare" => out.compare = true,
                 "--budget" => {
@@ -1233,7 +1316,7 @@ impl Args {
                 "--bench" => {}
                 "--help" | "-h" => {
                     println!(
-                        "x86_dispatch [--interp [--path step|budget] | --compare [--budget N]] [--only NAME] [--insns N] [--reps N] [--smoke]"
+                        "x86_dispatch [--interp [--path step|budget] | --compare [--budget N] [--strings BYTES]] [--only NAME] [--insns N] [--reps N] [--smoke]"
                     );
                     std::process::exit(0);
                 }
@@ -1244,6 +1327,18 @@ impl Args {
             out.insns > 0 && out.reps > 0 && out.budget > 0,
             "counts must be positive"
         );
+        if out.strings.is_some() {
+            assert!(out.compare, "--strings requires --compare");
+            if smoke {
+                out.insns = 100;
+            } else if !insns_set {
+                out.insns = 5_000;
+            }
+            assert!(
+                out.insns.is_multiple_of(5),
+                "--strings requires a multiple of five instructions"
+            );
+        }
         assert!(!(out.compare && out.interp), "choose --compare or --interp");
         assert!(out.compare || !budget_set, "--budget requires --compare");
         assert!(

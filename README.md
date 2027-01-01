@@ -87,6 +87,24 @@ The last five columns count instructions retired in blocks, interpreted
 instructions, executions of compiled blocks, inline loads and inline
 stores. A zero compiled count can indicate fallback to the portable JIT.
 
+### Measuring repeated string operations
+
+```sh
+cargo bench --all-features --bench x86_dispatch -- --compare --strings 1024 --reps 5
+cargo bench --all-features --bench x86_dispatch -- --compare --strings 31 --only long64/cmpsb --insns 50000
+```
+
+This selects eight loops in paged 32-bit and 64-bit modes. Each loop
+sets the source, destination and count, runs `REP MOVSB`, `REP STOSB`,
+`REPNE CMPSB` or `REPNE SCASB`, then jumps back. The compare and scan
+traverse the full range. The benchmark checks the final count, destination
+and instruction pointer in addition to the engine comparisons above.
+
+Choose 1 to 4096 bytes per REP and a multiple of five instructions
+(default 5,000, or 100 with `--smoke`). Rates count one megabyte per
+million elements, including loop setup time. A move counts each byte
+once even though it reads and writes it.
+
 ## Measuring the interpreter
 
 Run the budgeted interpreter workloads with paging off, with legacy
