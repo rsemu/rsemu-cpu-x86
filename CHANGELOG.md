@@ -10,6 +10,11 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.20](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.19...v0.4.20) - 2027-01-01
+
+### Other
+
+- streamline common x86 integer, stack and conditional instructions
 ## [0.4.19](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.18...v0.4.19) - 2027-01-01
 
 ### Added
