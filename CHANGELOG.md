@@ -10,6 +10,15 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.18](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.17...v0.4.18) - 2027-01-01
+
+### Added
+
+- compare x86 execution engines at exact clock budgets across three CPU modes
+
+### Other
+
+- inline flat DS accesses for paged 32-bit x86 and compatibility mode
 ## [0.4.17](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.16...v0.4.17) - 2027-01-01
 
 ### Added
