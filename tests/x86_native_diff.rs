@@ -14,9 +14,11 @@
 //!
 //! The value is the number of cases; `RSEMU_X86_NATIVE_SEED` picks the
 //! sequence (default 1), `RSEMU_X86_NATIVE_ONLY` narrows the generator to
-//! one family (`int`, `stack`, `frame` or `x87`). The `frame` selection
+//! one family (`int`, `stack`, `frame`, `strings` or `x87`). The `frame` selection
 //! exercises only ENTER and LEAVE, concentrating on unaligned frames,
 //! arena boundaries, nested displays and non-canonical frame pointers.
+//! The `strings` selection checks MOVS, STOS, LODS, CMPS and SCAS with
+//! and without repeat prefixes. It leaves ordinary seeded runs unchanged.
 //! `RSEMU_X86_NATIVE_EXAMPLES` is how
 //! many cases of each kind of mismatch are printed (default 1), and
 //! `RSEMU_X86_NATIVE_REPORT=1` prints the list without failing.
@@ -1217,6 +1219,57 @@ fn generate(rng: &mut Rng, forms: &[Form], only: Option<u8>) -> Input {
     }
 }
 
+/// Keep the full source and destination spans in the two-page arena
+/// even for 64 descending qwords. Include aliases and partial overlaps.
+fn string_input(rng: &mut Rng) -> Input {
+    let op = rng.pick(&[0xa4, 0xa6, 0xaa, 0xac, 0xae]);
+    let width = rng.pick(&[1, 2, 4, 8]);
+    let mut code = Vec::new();
+    if rng.chance(85) {
+        if matches!(op, 0xa6 | 0xae) && rng.chance(50) {
+            code.push(0xf2);
+        } else {
+            code.push(0xf3);
+        }
+    }
+    if rng.chance(50) {
+        code.push(0x67);
+    }
+    match width {
+        2 => code.push(0x66),
+        8 => code.push(0x48),
+        _ => {}
+    }
+    code.push(op + u8::from(width != 1));
+    let mut gpr = [0; 16];
+    gpr[0] = if rng.chance(40) { 0 } else { rng.next() };
+    gpr[1] = if rng.chance(50) {
+        rng.pick(&[0, 1, 2, 3, 16, 32, 64])
+    } else {
+        rng.below(65)
+    };
+    gpr[4] = ARENA + 0x1800;
+    let address = |rng: &mut Rng| {
+        if rng.chance(50) {
+            ARENA + 0x1000 + rng.below(65) - 32
+        } else {
+            ARENA + 0x400 + rng.below(0x1800)
+        }
+    };
+    gpr[6] = address(rng);
+    gpr[7] = match rng.below(4) {
+        0 => gpr[6],
+        1 => gpr[6] + rng.below(33) - 16,
+        _ => address(rng),
+    };
+    Input {
+        code,
+        gpr,
+        flags: rng.next() & FLAGS,
+        fx: fx_image(rng),
+    }
+}
+
 /// Concentrate on accesses near both ends of the stack without
 /// changing the sequence of an ordinary seeded run.
 fn frame_addresses(rng: &mut Rng, input: &mut Input) {
@@ -1569,6 +1622,7 @@ fn the_core_and_the_processor_agree_on_single_instructions() {
 
     let mut rng = Rng(seed);
     let frames = family.as_deref() == Ok("frame");
+    let strings = family.as_deref() == Ok("strings");
     let mut forms = forms();
     if frames {
         forms.retain(|f| !f.two && matches!(f.opcode, 0xc8 | 0xc9));
@@ -1582,12 +1636,22 @@ fn the_core_and_the_processor_agree_on_single_instructions() {
     let mut trapped = 0u64;
     let mut wider_faults = 0;
     for case in 0..cases {
-        let mut input = generate(&mut rng, &forms, only);
+        let mut input = if strings {
+            string_input(&mut rng)
+        } else {
+            generate(&mut rng, &forms, only)
+        };
         if frames {
             frame_addresses(&mut rng, &mut input);
         }
         native.reset_arena(&image);
         let want = native.run(&input);
+        if strings {
+            assert_eq!(
+                want.signal, 0,
+                "string case {case} must stay inside the arena"
+            );
+        }
         let word = |fx: &[u8; 512], at: usize| u16::from_le_bytes([fx[at], fx[at + 1]]);
         if word(&want.fx, 2) & !word(&input.fx, 2) & !word(&input.fx, 0) & 0x18 != 0 {
             trapped += 1;

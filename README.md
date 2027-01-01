@@ -173,6 +173,24 @@ with `jit_blocks` to see how often blocks ran as native code.
 in generated code. The `jit_` fields are host statistics and are
 excluded from guest checkpoints.
 
+## Comparing string operations with hardware
+
+On x86-64 Linux the native comparison can exercise MOVS, STOS, LODS,
+CMPS and SCAS. It varies the element width, address size, direction,
+alignment and repeat count. Both operand ranges stay inside two pages
+of test RAM and can overlap. The comparison checks all general registers,
+flags and RAM against the host after each instruction.
+
+```sh
+RSEMU_X86_NATIVE_ONLY=strings RSEMU_X86_NATIVE_DIFF=100000 RSEMU_X86_NATIVE_SEED=42 \
+  cargo test --release --all-features --test x86_native_diff -- --nocapture
+```
+
+A repeated comparison needs only equality to decide whether to
+continue. The CPU computes the full arithmetic flags at completion
+or a stop between iterations. On a guest fault, the count and indexes
+retain progress and the flags return to their values at entry.
+
 ## Comparing stack frames with hardware
 
 On x86-64 Linux, run the same `ENTER` and `LEAVE` instructions on the
