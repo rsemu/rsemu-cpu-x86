@@ -612,7 +612,10 @@ impl FetchWindow {
 enum EaKind {
     /// No memory operand.
     None,
-    /// The ModRM byte's addressing form.
+    /// A register plus the signed displacement. Resolve the register
+    /// number (including REX.B) and segment once, and read it each time.
+    Base { segment: u8, register: u8 },
+    /// The other ModRM addressing forms.
     ModRm,
     /// The direct-offset moves, whose address is their immediate.
     Direct,
@@ -700,8 +703,19 @@ impl Plan {
             || [insn.dst, insn.src, insn.aux]
                 .iter()
                 .any(|a| a.uses_modrm_memory());
-        let ea = if f.modrm.is_some_and(|m| !m.is_register()) && wants_memory {
-            EaKind::ModRm
+        let ea = if let Some(m) = f.modrm
+            && !m.is_register()
+            && wants_memory
+        {
+            // Neither a SIB nor the displacement-only or IP-relative form.
+            if matches!(f.addrsize, 4 | 8) && m.rm != 4 && !(m.rm == 5 && m.md == 0) {
+                EaKind::Base {
+                    segment: f.mem_segment(),
+                    register: f.rm_num(),
+                }
+            } else {
+                EaKind::ModRm
+            }
         } else if [insn.dst, insn.src]
             .iter()
             .any(|a| matches!(a, Arg::Ob | Arg::Ov))
@@ -3801,10 +3815,23 @@ impl<'a> Exec<'a> {
     #[inline(always)]
     fn begin_decoded(&mut self, decoded: &Decoded) {
         self.insn_len = decoded.fields.len;
-        if decoded.plan.ea == EaKind::None {
-            self.ea = None;
-        } else {
-            self.prepare_ea(&decoded.fields, decoded.plan.ea);
+        let f = &decoded.fields;
+        match decoded.plan.ea {
+            EaKind::None => self.ea = None,
+            EaKind::Base { segment, register } => {
+                // Truncating the sum gives exactly the low 32 bits
+                // of wrapping 32-bit addition under an address override.
+                let address = self
+                    .state
+                    .regs
+                    .qword(register)
+                    .wrapping_add(f.disp as i64 as u64)
+                    & Self::mask(f.addrsize);
+                debug_assert_eq!(segment, f.mem_segment());
+                debug_assert_eq!(address, self.ea_offset(f, f.modrm.expect("base form")));
+                self.ea = Some((segment, address));
+            }
+            other => self.prepare_ea(f, other),
         }
     }
 
@@ -4092,7 +4119,7 @@ impl<'a> Exec<'a> {
     /// the access.
     fn prepare_ea(&mut self, f: &Fields, kind: EaKind) {
         self.ea = None;
-        // Which of the three it is was settled with the decode
+        // The addressing form was settled with the decode
         // ([`Plan::of`]); what is left is the part that reads registers.
         match (kind, f.modrm) {
             (EaKind::ModRm, Some(m)) => {

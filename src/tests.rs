@@ -8004,6 +8004,47 @@ mod long_mode {
             }
         }
 
+        /// The memo may cache the base register number, never its value.
+        /// R13 also exercises REX.B and the mod=01 encoding whose mod=00
+        /// counterpart would have been instruction-pointer relative.
+        #[test]
+        fn a_cached_base_reads_the_current_register_and_wraps_at_address_size() {
+            let start = 0x30_0000;
+            for engine in engines() {
+                for narrow in [false, true] {
+                    let high = if narrow { 0xfeed_0000_0000_0000 } else { 0 };
+                    let mut code = movabs(13, high | (start + 8));
+                    code.extend([0xb9, 4, 0, 0, 0, 0x31, 0xc0]); // mov ecx,4 ; xor eax,eax
+                    if narrow {
+                        code.push(0x67);
+                    }
+                    code.extend([
+                        0x49,
+                        0x03,
+                        0x45,
+                        0xf8, // add rax,[r13-8]
+                        0x49,
+                        0x83,
+                        0xc5,
+                        8, // add r13,8
+                        0xff,
+                        0xc9, // dec ecx
+                        0x75,
+                        if narrow { 0xf3 } else { 0xf4 }, // jnz add
+                        0xf4,
+                    ]);
+                    let pc = Pc::long64(engine, &code);
+                    for n in 0..4 {
+                        pc.write64(start + 8 * n, 1 << n);
+                    }
+                    pc.run(10_000);
+                    assert!(pc.cpu.is_halted(), "{engine:?}");
+                    assert_eq!(pc.regs().rax, 15, "{engine:?} narrow={narrow}");
+                    assert_eq!(pc.regs().r[5], high | (start + 40));
+                }
+            }
+        }
+
         /// The first inaccessible operand, in execution order, supplies
         /// CR2. A host can use that address to page in just what is missing.
         #[test]
