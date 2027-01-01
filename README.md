@@ -101,6 +101,23 @@ instruction bytes again. The cache remembers the register numbers and
 addressing form. Values, effective addresses,
 access checks and bus cycles still come from the current instruction.
 
+## Comparing stack frames with hardware
+
+On x86-64 Linux, run the same `ENTER` and `LEAVE` instructions on the
+host processor and in the emulator. The generator includes nested
+frames, overlapping display pointers and unaligned stack accesses at
+the edges of mapped memory.
+
+```sh
+RSEMU_X86_NATIVE_ONLY=frame RSEMU_X86_NATIVE_DIFF=100000 RSEMU_X86_NATIVE_SEED=42 \
+  cargo test --release --all-features --test x86_native_diff -- --nocapture
+```
+
+The comparison checks exception vectors and page fault addresses.
+When `ENTER` faults, the emulator checks the operands before making
+any pushes. Hardware can leave partial writes, so the comparison skips
+stack contents for that case.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

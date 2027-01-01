@@ -14,7 +14,10 @@
 //!
 //! The value is the number of cases; `RSEMU_X86_NATIVE_SEED` picks the
 //! sequence (default 1), `RSEMU_X86_NATIVE_ONLY` narrows the generator to
-//! one family (`int`, `stack` or `x87`), `RSEMU_X86_NATIVE_EXAMPLES` is how
+//! one family (`int`, `stack`, `frame` or `x87`). The `frame` selection
+//! exercises only ENTER and LEAVE, concentrating on unaligned frames,
+//! arena boundaries, nested displays and non-canonical frame pointers.
+//! `RSEMU_X86_NATIVE_EXAMPLES` is how
 //! many cases of each kind of mismatch are printed (default 1), and
 //! `RSEMU_X86_NATIVE_REPORT=1` prints the list without failing.
 //!
@@ -632,10 +635,12 @@ impl Core {
 
         let run = self.cpu.run_to_exit_ticks(1 << 20);
         let mut vector = 0;
+        let mut cr2 = 0;
         let signal = match run.exit {
             Some(exit) if exit.reason == ExitReason::SYSCALL && exit.pc == TEST + len as u64 => 0,
             Some(exit) if exit.reason == ExitReason::FAULT && exit.pc == TEST => {
                 vector = exit.detail as u8;
+                cr2 = exit.address;
                 match vector {
                     6 => 4,
                     1 | 3 => 5,
@@ -663,7 +668,7 @@ impl Core {
         Outcome {
             signal,
             vector,
-            cr2: 0,
+            cr2,
             gpr,
             flags: u64::from(regs.eflags) & FLAGS,
             fx,
@@ -1212,6 +1217,27 @@ fn generate(rng: &mut Rng, forms: &[Form], only: Option<u8>) -> Input {
     }
 }
 
+/// Concentrate on accesses near both ends of the stack without
+/// changing the sequence of an ordinary seeded run.
+fn frame_addresses(rng: &mut Rng, input: &mut Input) {
+    let edge = |rng: &mut Rng| {
+        let boundary = rng.pick(&[ARENA, ARENA + ARENA_LEN as u64]);
+        boundary + rng.below(49) - 24
+    };
+    let sp = match rng.below(4) {
+        0 => edge(rng),
+        1 => ARENA + rng.below(256),
+        _ => ARENA + 0x1000 + rng.below(32),
+    };
+    input.gpr[4] = sp;
+    input.gpr[5] = match rng.below(6) {
+        0 => 0x8000_0000_0000_0000,
+        1 => sp + rng.below(65) - 32,
+        2 => pointer(rng),
+        _ => edge(rng),
+    };
+}
+
 /// Intel SDM vol. 3A, "4-Level Paging and 5-Level Paging". When
 /// CR4.LA57 is set, bits 63:57 must equal bit 56. With four levels
 /// bits 63:48 must equal bit 47. CPUID alone cannot say which mode
@@ -1266,6 +1292,20 @@ fn difference(
             " signal: core {} cpu {} (vectors {} vs {}, rsp {:#x} rbp {:#x});",
             core.signal, native.signal, core.vector, native.vector, input.gpr[4], input.gpr[5]
         );
+    }
+    let opcode = signature(&input.code);
+    if matches!(opcode.as_str(), "c8" | "c9") {
+        if native.signal == core.signal && native.vector != core.vector {
+            what.push("vector");
+            detail += &format!(" vector: core {} cpu {};", core.vector, native.vector);
+        }
+        if native.vector == 14 && core.vector == 14 && core.cr2 != native.cr2 {
+            what.push("address");
+            detail += &format!(
+                " fault address: core {:#x} cpu {:#x} (rsp {:#x} rbp {:#x});",
+                core.cr2, native.cr2, input.gpr[4], input.gpr[5]
+            );
+        }
     }
     let mut registers = false;
     for i in 0..16 {
@@ -1369,7 +1409,7 @@ fn difference(
     // `ENTER` that faults: the processor has made its pushes by the time
     // the write at the new stack pointer faults, and the core makes none
     // (`Exec::enter`, and `docs/cpu/x86.md` on stores that tear).
-    let torn_enter = signature(&input.code) == "c8" && native.signal != 0;
+    let torn_enter = opcode == "c8" && native.signal != 0;
     if native.arena != core.arena && !torn_enter {
         what.push("mem");
         let first = (0..ARENA_LEN)
@@ -1503,7 +1543,8 @@ fn the_core_and_the_processor_agree_on_single_instructions() {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(1);
-    let only = match std::env::var("RSEMU_X86_NATIVE_ONLY").as_deref() {
+    let family = std::env::var("RSEMU_X86_NATIVE_ONLY");
+    let only = match family.as_deref() {
         Ok("int") => Some(INT),
         Ok("stack") => Some(STACK),
         Ok("x87") => Some(X87),
@@ -1527,7 +1568,11 @@ fn the_core_and_the_processor_agree_on_single_instructions() {
     }
 
     let mut rng = Rng(seed);
-    let forms = forms();
+    let frames = family.as_deref() == Ok("frame");
+    let mut forms = forms();
+    if frames {
+        forms.retain(|f| !f.two && matches!(f.opcode, 0xc8 | 0xc9));
+    }
     let image = arena_image(&mut rng);
     // signature and what differs -> (count, first example)
     let mut found: BTreeMap<String, (u64, Vec<String>)> = BTreeMap::new();
@@ -1537,7 +1582,10 @@ fn the_core_and_the_processor_agree_on_single_instructions() {
     let mut trapped = 0u64;
     let mut wider_faults = 0;
     for case in 0..cases {
-        let input = generate(&mut rng, &forms, only);
+        let mut input = generate(&mut rng, &forms, only);
+        if frames {
+            frame_addresses(&mut rng, &mut input);
+        }
         native.reset_arena(&image);
         let want = native.run(&input);
         let word = |fx: &[u8; 512], at: usize| u16::from_le_bytes([fx[at], fx[at + 1]]);

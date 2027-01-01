@@ -7992,6 +7992,61 @@ mod long_mode {
             }
         }
 
+        /// The first inaccessible operand, in execution order, supplies
+        /// CR2. A host can use that address to page in just what is missing.
+        #[test]
+        fn enter_reports_the_first_faulting_stack_operand() {
+            const TOP: u64 = 0x40_0000;
+            for engine in engines() {
+                for (sp, bp, level, address, access) in [
+                    // Both pushes miss. The first one starts above the hole's start.
+                    (TOP + 12, TOP, 1, TOP + 4, ExitAccess::Write),
+                    // The entire display and the final stack pointer miss.
+                    (TOP + 64, TOP + 96, 3, TOP + 56, ExitAccess::Write),
+                    // Display starts in the pushed word and crosses into the hole.
+                    (TOP, TOP + 4, 2, TOP, ExitAccess::Read),
+                    // The second push reaches below the bottom of memory.
+                    (8, 0x2000, 1, u64::MAX - 7, ExitAccess::Write),
+                ] {
+                    let mut code = movabs(4, sp);
+                    code.extend(movabs(5, bp));
+                    code.extend([0xc8, 0, 0, level, 0xf4]);
+                    let pc = Pc::long64(engine, &code);
+                    pc.cpu.set_exit_mask(ExitMask::NONE.with(ExitReason::FAULT));
+                    let before = pc.read64(TOP - 8);
+                    for _ in 0..2 {
+                        let exit = pc.exit(100_000).expect("fault on ENTER");
+                        assert_eq!(exit.reason, ExitReason::FAULT);
+                        assert_eq!(FaultDetail::from_detail(exit.detail).vector, 14);
+                        assert_eq!((exit.address, exit.access), (address, access), "{engine:?}");
+                        let regs = pc.cpu.regs();
+                        assert_eq!((regs.rsp, regs.rbp), (sp, bp));
+                        assert_eq!(pc.read64(TOP - 8), before, "no partial push");
+                    }
+                }
+            }
+        }
+
+        /// The display starts one byte below the frame pointer push,
+        /// so seven of its bytes must come from the pushed value.
+        #[test]
+        fn enter_loads_an_overlapping_display_after_the_first_push() {
+            let sp = 0x30_0010;
+            let bp = sp - 1;
+            for engine in engines() {
+                let mut code = movabs(4, sp);
+                code.extend(movabs(5, bp));
+                code.extend([0xc8, 0, 0, 2, 0xf4]);
+                let pc = Pc::long64(engine, &code);
+                pc.write64(sp - 16, u64::MAX);
+                pc.run(400);
+                assert!(pc.cpu.is_halted());
+                assert_eq!(pc.read64(sp - 8), bp);
+                assert_eq!(pc.read64(sp - 16), (bp << 8) | 0xff);
+                assert_eq!(pc.read64(sp - 24), sp - 8);
+            }
+        }
+
         /// `CR2` is put back by a `#PF` the host takes to what it was when
         /// the faulting *instruction* began (`Exec::cr2_entry`), and one
         /// `Exec` now serves a whole run — so the value has to be taken again

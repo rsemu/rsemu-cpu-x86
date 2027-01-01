@@ -5277,6 +5277,34 @@ impl<'a> Exec<'a> {
         Ok(())
     }
 
+    /// A display load that can see bytes from preceding pushes cannot
+    /// be performed early. Check its permissions before the next push,
+    /// then read the actual value once those earlier pushes are visible.
+    fn probe_frame_read(&mut self, offset: u64, size: u8) -> Ex<()> {
+        let lin = self.seg_linear(seg::SS, offset, u64::from(size), false)?;
+        let user = self.cpl() == 3;
+        let mut at = lin;
+        for page in 0..2 {
+            let phys = if self.state.sys.paging() {
+                self.translate(at, false, user)?
+            } else {
+                at
+            };
+            if self.exits(ExitReason::FAULT)
+                && let Err(error) = self.mem.read(self.masked(phys), Width::U8, MemAttrs::DEBUG)
+            {
+                self.state.faults = self.state.faults.wrapping_add(1);
+                self.state.last_fault = self.masked(phys);
+                return Err(self.bus_fault(at, paging::Access::data(false, user), error));
+            }
+            if page != 0 || !Self::crosses_page(lin, size) {
+                break;
+            }
+            at = self.linear_byte(lin & !0xfff, 0x1000);
+        }
+        Ok(())
+    }
+
     /// `ENTER`: make a stack frame and copy the enclosing frames' pointers
     /// into it, which is what a language with nested procedures needs.
     fn enter(&mut self, f: &Fields) -> Ex<()> {
@@ -5325,15 +5353,26 @@ impl<'a> Exec<'a> {
         let apart =
             !self.legacy() && from >= span && sp >= pushes && (from - span >= sp || from <= low);
         let mut loaded = [0u64; 31];
-        if apart && copies > 0 {
-            self.require_pushes(u64::from(size))?;
-            for i in 0..copies {
-                let at = from.wrapping_sub((i + 1) * u64::from(size)) & Self::mask(stack);
-                loaded[i as usize] = self.read_mem(seg::SS, at, size)?;
-                self.require_pushes(u64::from(size) * (i + 2))?;
+        if !self.legacy() {
+            let bytes = u64::from(size);
+            let mask = Self::mask(stack);
+            // Probe each push separately, top down. Testing a single
+            // contiguous range low end first reports the wrong CR2 if
+            // more than one push would fault.
+            self.require_writable(seg::SS, sp.wrapping_sub(bytes) & mask, bytes)?;
+            for i in 1..=u64::from(level) {
+                if i <= copies {
+                    let at = from.wrapping_sub(i * bytes) & mask;
+                    if apart {
+                        loaded[(i - 1) as usize] = self.read_mem(seg::SS, at, size)?;
+                    } else {
+                        self.probe_frame_read(at, size)?;
+                    }
+                }
+                let at = sp.wrapping_sub((i + 1) * bytes) & mask;
+                self.require_writable(seg::SS, at, bytes)?;
             }
         }
-        self.require_pushes(pushes)?;
         if frame != 0 && !self.legacy() {
             let width = self.stack_addr_size();
             let end = self.sp().wrapping_sub(pushes).wrapping_sub(frame) & Self::mask(width);
