@@ -101,6 +101,22 @@ instruction bytes again. The cache remembers the register numbers and
 addressing form. Values, effective addresses,
 access checks and bus cycles still come from the current instruction.
 
+The interpreter also borrows the decoded execution plan, skips address
+preparation for register-only operations and charges fetch and base
+execution together for in-page instructions. In a paired Callgrind
+run on x86-64 Linux, the changes including inlined addition and
+subtraction reduced the following host instruction counts inside
+`run_budget`. Each row includes one million guest instructions plus
+the same warm-up.
+
+| Workload | Before (millions) | After (millions) |
+| --- | ---: | ---: |
+| `long64/alu-loop` | 1,068.7 | 1,052.1 |
+| `long64/call-ret` | 1,491.7 | 1,466.9 |
+| `long64/load-heavy` | 1,428.2 | 1,417.8 |
+| `paged32/memcpy` | 1,201.2 | 1,181.2 |
+| `prot32/branchy` | 997.7 | 975.2 |
+
 ## Comparing stack frames with hardware
 
 On x86-64 Linux, run the same `ENTER` and `LEAVE` instructions on the

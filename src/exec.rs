@@ -3504,6 +3504,7 @@ impl<'a> Exec<'a> {
     /// One implementation rather than three: the flag rules are identical
     /// modulo where the sign bit and the carry out sit, and three copies is
     /// three places for them to drift apart.
+    #[inline(always)]
     pub(super) fn add(&mut self, a: u64, b: u64, carry: bool, size: u8) -> u64 {
         let mask = Self::mask(size);
         let a = a & mask;
@@ -3524,6 +3525,7 @@ impl<'a> Exec<'a> {
     }
 
     /// Subtract, at any operand size.
+    #[inline(always)]
     pub(super) fn sub(&mut self, a: u64, b: u64, borrow: bool, size: u8) -> u64 {
         let mask = Self::mask(size);
         let a = a & mask;
@@ -3799,8 +3801,11 @@ impl<'a> Exec<'a> {
     #[inline(always)]
     fn begin_decoded(&mut self, decoded: &Decoded) {
         self.insn_len = decoded.fields.len;
-        self.prepare_ea(&decoded.fields, decoded.plan.ea);
-        self.charge(decoded.plan.clocks);
+        if decoded.plan.ea == EaKind::None {
+            self.ea = None;
+        } else {
+            self.prepare_ea(&decoded.fields, decoded.plan.ea);
+        }
     }
 
     fn instruction(&mut self, memo: &mut DecodeMemo) -> Ex<()> {
@@ -3819,7 +3824,7 @@ impl<'a> Exec<'a> {
                     let (rsp, eflags) = (self.state.regs.rsp, self.state.regs.eflags);
                     #[cfg(debug_assertions)]
                     let before = self.state.regs;
-                    let plan = decoded.plan;
+                    let plan = &decoded.plan;
                     self.begin_decoded(decoded);
                     let result = self.execute_integer(&decoded.fields, plan);
                     if result.is_err() {
@@ -3841,17 +3846,19 @@ impl<'a> Exec<'a> {
                 // A byte fetch can fault before we know the opcode.
                 self.fill_queue()?;
                 slow = Decoded::unkeyed(self.decode_by_byte(map, bits)?);
+                // The in-page decoder admits at most 15 bytes. Only
+                // this path can fetch a longer instruction. A 386
+                // raises #GP before charging its execution clocks.
+                if !self.legacy() && usize::from(slow.fields.len) > DecodeMemo::MAX_LEN {
+                    self.insn_len = slow.fields.len;
+                    return Err(Fault::gp(0));
+                }
+                self.charge(slow.plan.clocks);
                 &slow
             }
         };
         let fields = &decoded.fields;
-        let plan = decoded.plan;
-        // An instruction longer than fifteen bytes is not an instruction: the
-        // 386 raises #GP rather than executing an arbitrarily long prefix run.
-        if !self.legacy() && fields.len > 15 {
-            self.insn_len = fields.len;
-            return Err(Fault::gp(0));
-        }
+        let plan = &decoded.plan;
         self.begin_decoded(decoded);
         // `LOCK#` asserted: hold the space's bus lock across the whole
         // instruction, so that its read and its write are one indivisible
@@ -4052,8 +4059,11 @@ impl<'a> Exec<'a> {
         };
         let decoded = memo.slots.get(slot)?;
         let (taken, last) = (u64::from(decoded.fields.len), decoded.last);
-        // `taken` is at most a page, so neither product below can overflow.
-        self.charge(self.variant().bus_clocks() * taken as u32);
+        // At most 15 bytes and one instruction. There is no observer
+        // or fault between the fetch and the base execution charge.
+        // Extra effective-address cycles on the 8086 still go through
+        // the byte-at-a-time decoder.
+        self.charge(self.variant().bus_clocks() * taken as u32 + decoded.plan.clocks);
         self.state.open_bus = last;
         // In the guest's own width, as `fetch_byte` advances it; the limit
         // check above is what says the low half does not wrap.
@@ -4348,7 +4358,7 @@ impl<'a> Exec<'a> {
     // -----------------------------------------------------------------
 
     #[inline]
-    fn execute(&mut self, f: &Fields, plan: Plan) -> Ex<()> {
+    fn execute(&mut self, f: &Fields, plan: &Plan) -> Ex<()> {
         if !plan.integer {
             return self.execute_extension(f, plan);
         }
@@ -4364,7 +4374,7 @@ impl<'a> Exec<'a> {
     /// unit, whose row is not an x87 operation) carries on into the integer
     /// match exactly as it did.
     #[inline(never)]
-    fn execute_extension(&mut self, f: &Fields, plan: Plan) -> Ex<()> {
+    fn execute_extension(&mut self, f: &Fields, plan: &Plan) -> Ex<()> {
         let insn = f.insn;
         // A part with **no** floating-point unit answers every escape the way
         // this core did before there was one: `#NM` with `CR0.EM` or `CR0.TS`
@@ -4415,7 +4425,7 @@ impl<'a> Exec<'a> {
     /// The integer instruction set, and everything else that is not one of
     /// [`Exec::execute_extension`]'s five families.
     #[allow(clippy::too_many_lines)]
-    fn execute_integer(&mut self, f: &Fields, plan: Plan) -> Ex<()> {
+    fn execute_integer(&mut self, f: &Fields, plan: &Plan) -> Ex<()> {
         let size = plan.size;
         let insn = f.insn;
         match insn.op {
@@ -5076,7 +5086,7 @@ impl<'a> Exec<'a> {
     }
 
     /// `MOV`, which needs three special cases the generic path cannot express.
-    fn mov(&mut self, f: &Fields, plan: Plan) -> Ex<()> {
+    fn mov(&mut self, f: &Fields, plan: &Plan) -> Ex<()> {
         let size = plan.size;
         let insn = f.insn;
         // `MOV Sreg,r/m` on a 386 cannot name `CS`: the only way to change the
@@ -5190,7 +5200,7 @@ impl<'a> Exec<'a> {
         }
     }
 
-    fn arith(&mut self, f: &Fields, plan: Plan) -> Ex<()> {
+    fn arith(&mut self, f: &Fields, plan: &Plan) -> Ex<()> {
         let size = plan.size;
         let insn = f.insn;
         let carry = self.flag(flags::CF);
