@@ -564,10 +564,9 @@ fn spread_rate(units: u64, (median, fastest, slowest): (Duration, Duration, Dura
     )
 }
 
-/// The 64-bit workloads `--interp` adds: the same five shapes as
-/// [`workloads`], re-encoded where 64-bit mode changes the encoding (`40`-`4f`
-/// are `REX` prefixes there, not `INC`/`DEC`), plus a call-and-return loop,
-/// because a stack access is the commonest memory operand real code has.
+/// The 64-bit workloads for `--interp` and `--compare`. Four loops match
+/// [`workloads`] with the long-mode encodings. The others exercise near
+/// calls and returns, integer extension and dependent stack accesses.
 ///
 /// Pointer registers hold offsets into the data window and are marked in
 /// [`Case::pointers`], so the harness rebases them to `differential::HIGH`.
@@ -619,6 +618,27 @@ fn workloads64() -> Vec<Workload> {
     // 7: jmp 0 / 9: ret.
     let calls = vec![0x50, 0x59, 0xe8, 0x02, 0x00, 0x00, 0x00, 0xeb, 0xf7, 0xc3];
 
+    // The low byte of EAX visits all 256 values. Below 128 the two
+    // extensions agree, above it the signed comparison changes direction.
+    let mut extend = vec![
+        0x0f, 0xb6, 0xc8, // movzx ecx, al
+        0x0f, 0xbe, 0xd0, // movsx edx, al
+        0x8d, 0x5a, 0x20, // lea ebx, [rdx + 32]
+        0x39, 0xcb, // cmp ebx, ecx
+        0x0f, 0x9c, 0xc1, // setl cl
+        0x0f, 0x4c, 0xda, // cmovl ebx, edx
+        0xff, 0xc0, // inc eax
+    ];
+    extend.extend_from_slice(&jmp_back(-((extend.len() + 2) as i8)));
+
+    // Reverse the four registers on each trip. Every pop depends on
+    // a store and the stack pointer returns to its starting value.
+    let stack = vec![
+        0x50, 0x51, 0x52, 0x53, // push rax, rcx, rdx, rbx
+        0x58, 0x59, 0x5a, 0x5b, // pop rax, rcx, rdx, rbx
+        0xeb, 0xf6, // jmp to start
+    ];
+
     vec![
         Workload {
             name: "alu-loop",
@@ -648,6 +668,14 @@ fn workloads64() -> Vec<Workload> {
         Workload {
             name: "call-ret",
             case: Case::new(calls).long(),
+        },
+        Workload {
+            name: "extend",
+            case: Case::new(extend).long(),
+        },
+        Workload {
+            name: "stack",
+            case: Case::seeded(stack).long(),
         },
     ]
 }

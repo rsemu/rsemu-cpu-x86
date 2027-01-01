@@ -116,6 +116,11 @@ cargo bench --all-features --bench x86_dispatch -- --interp --path budget --insn
 ```
 
 To isolate a row, add `--only long64/alu-loop` or `--only paged32/memcpy`.
+Use `--only long64/extend` for signed and unsigned extensions followed by
+`LEA`, `SETcc` and `CMOV`. Both outcomes occur over 256 loop iterations.
+Use `--only long64/stack` for four pushes and four dependent pops. Both
+workloads also support `--compare` to check all three engines.
+
 For Callgrind, count instructions inside `X86::run_budget` and include the
 warm-up when dividing by guest instructions. On x86-64, one million guest
 instructions and one repetition plus the warm-up gave these counts with

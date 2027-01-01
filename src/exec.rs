@@ -733,15 +733,21 @@ impl Plan {
             !(escape || f.is_vex() || insn.op.is_x87() || insn.is_mmx() || insn.op.is_simd());
         // The simple integer operations only write a general register
         // after the last check that can fault. A memory ALU destination
-        // can still fault after changing flags, and a near call or return
-        // can fault after moving the stack pointer. Keep those two values
-        // alongside the starting IP. System and segment moves, locked
-        // retries and multi-register operations keep the full image.
+        // can still fault after changing flags. A stack access can move
+        // RSP before a fault, as when POP reads the stack successfully
+        // and faults on the destination. Save both values alongside the
+        // starting IP. A segment PUSH or POP has an Other operand and
+        // keeps the full image, as do system moves and locked retries.
         let late_entry = integer
             && !locks
             && match insn.op {
                 Op::MOV => !matches!(dst, Operand::Other(_)) && !matches!(src, Operand::Other(_)),
-                Op::ADD
+                Op::PUSH | Op::POP => !matches!(dst, Operand::Other(_)),
+                Op::LEA
+                | Op::MOVZX
+                | Op::MOVSX
+                | Op::MOVSXD
+                | Op::ADD
                 | Op::ADC
                 | Op::SUB
                 | Op::SBB
@@ -759,7 +765,7 @@ impl Plan {
                 | Op::NOP
                 | Op::CALL
                 | Op::RET => true,
-                op => op.is_conditional_jump(),
+                op => op.is_conditional_jump() || op.is_setcc() || op.is_cmov(),
             };
         Plan {
             size: Exec::width(f),
@@ -4449,8 +4455,9 @@ impl<'a> Exec<'a> {
         self.execute_integer(f, plan)
     }
 
-    /// The integer instruction set, and everything else that is not one of
-    /// [`Exec::execute_extension`]'s five families.
+    /// Keep common arithmetic, moves, branches and stack accesses in a
+    /// smaller dispatch. The other integer operations have larger stack
+    /// frames and share fewer of the precomputed operands in `plan`.
     #[allow(clippy::too_many_lines)]
     fn execute_integer(&mut self, f: &Fields, plan: &Plan) -> Ex<()> {
         let size = plan.size;
@@ -4488,27 +4495,134 @@ impl<'a> Exec<'a> {
             Op::MOV => self.mov(f, plan)?,
             Op::MOVZX | Op::MOVSX => {
                 let src_size = if insn.src == Arg::Eb { 1 } else { 2 };
-                let raw = self.read_arg(f, insn.src, src_size)?;
+                let raw = self.read_operand(f, plan.src, src_size)?;
                 let value = if insn.op == Op::MOVZX {
                     raw
                 } else {
                     Self::sign_extend(raw, src_size)
                 };
-                self.write_arg(f, insn.dst, f.opsize, value)?;
+                self.write_operand(f, plan.dst, f.opsize, value)?;
             }
             // `MOVSXD` reclaimed `ARPL`'s encoding, and its source is always
             // thirty-two bits: without `REX.W` it is an expensive `mov r32,
             // r/m32`, and with one it is the only sign-extending move from a
             // doubleword long mode has.
             Op::MOVSXD => {
-                let raw = self.read_arg(f, insn.src, 4)?;
+                let raw = self.read_operand(f, plan.src, 4)?;
                 let value = if f.opsize == 8 {
                     Self::sign_extend(raw, 4)
                 } else {
                     raw
                 };
-                self.write_arg(f, insn.dst, f.opsize, value)?;
+                self.write_operand(f, plan.dst, f.opsize, value)?;
             }
+            Op::CALL => self.call_near(f)?,
+            Op::JMP => {
+                let target = match insn.dst {
+                    Arg::Jv | Arg::Jb => self.relative_target(f),
+                    _ => self.read_arg(f, insn.dst, f.opsize)?,
+                };
+                self.jump_near(target, f.opsize)?;
+            }
+            Op::RET => {
+                let ip = self.pop(f.opsize)?;
+                let extra = if matches!(insn.dst, Arg::Iw | Arg::Iv | Arg::Iz) {
+                    f.imm & 0xffff
+                } else {
+                    0
+                };
+                self.jump_near(ip, f.opsize)?;
+                let sp = self.sp().wrapping_add(extra);
+                self.set_sp(sp);
+            }
+            op if op.is_conditional_jump() => {
+                let cc = op.condition_code().unwrap_or(0);
+                if self.condition(cc) {
+                    let target = self.relative_target(f);
+                    self.jump_near(target, f.opsize)?;
+                }
+            }
+            Op::LEA => {
+                // A register is not an address: "#UD If source operand is
+                // not a memory location" (*Intel SDM* volume 2, `LEA`), in
+                // every mode. An 8086 has no invalid-opcode exception and
+                // stores the address its last instruction computed, which is
+                // what the corpus holds it to.
+                if f.rm_is_register() && !self.legacy() {
+                    return Err(Fault::bare(VEC_UD));
+                }
+                let offset = self.ea().1;
+                // The address size decides how much of the address exists; the
+                // operand size decides how much of it is stored.
+                let offset = offset & Self::mask(f.addrsize);
+                self.write_operand(f, plan.dst, f.opsize, offset)?;
+            }
+            Op::PUSH => self.push_op(f, plan.dst)?,
+            Op::POP => {
+                let value = self.pop(f.opsize)?;
+                // *Intel SDM* volume 2, `POP`: "If the ESP register is used as
+                // a base register for addressing a destination operand in
+                // memory, the POP instruction computes the effective address
+                // of the operand **after** it increments the ESP register."
+                //
+                // So the address is recomputed here rather than reused from
+                // decode. It costs one recomputation on every `POP` to memory
+                // and it is the only way to be right: `pop 0x10(%rsp)` — which
+                // is how a compiler writes `local_irq_save` on x86-64 — stores
+                // eight bytes lower than it should when the address is taken
+                // before the pop, quietly overwriting whatever local lives
+                // there. A Linux kernel does exactly that in `__text_poke`,
+                // loses the argument in the clobbered slot, and dies with a
+                // null-pointer dereference sixteen instructions later
+                // (`tests/pc64_linux.rs`).
+                //
+                // Only 32- and 64-bit addressing can name the stack pointer as
+                // a base at all, so a 16-bit `POP` recomputes the same answer
+                // it already had.
+                if let Some(m) = f.modrm
+                    && !m.is_register()
+                    && insn.dst.uses_modrm_memory()
+                {
+                    self.ea = Some((f.mem_segment(), self.ea_offset(f, m)));
+                }
+                self.write_operand(f, plan.dst, f.opsize, value)?;
+            }
+            op if op.is_cmov() => {
+                if !self.cfg.features.cmov {
+                    return Err(Fault::bare(VEC_UD));
+                }
+                let cc = op.condition_code().unwrap_or(0);
+                let value = self.read_operand(f, plan.src, size)?;
+                // The destination is written **either way**: a `CMOV` whose
+                // condition is false still zero-extends a 32-bit destination
+                // into its 64-bit register, because the write happens and only
+                // the value is selected. Writing back what was read is how
+                // that stays true without a second code path.
+                let value = if self.condition(cc) {
+                    value
+                } else {
+                    self.read_operand(f, plan.dst, size)?
+                };
+                self.write_operand(f, plan.dst, size, value)?;
+            }
+            op if op.is_setcc() => {
+                let cc = op.condition_code().unwrap_or(0);
+                let value = u64::from(self.condition(cc));
+                self.write_operand(f, plan.dst, 1, value)?;
+            }
+            _ => return self.execute_other_integer(f, plan),
+        }
+        Ok(())
+    }
+
+    /// Remaining instructions after extension and common integer dispatch.
+    /// Keep this out of line so a simple move need not set up this frame.
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    fn execute_other_integer(&mut self, f: &Fields, plan: &Plan) -> Ex<()> {
+        let size = plan.size;
+        let insn = f.insn;
+        match insn.op {
             Op::RDMSR => self.rdmsr()?,
             Op::RDTSC => self.rdtsc()?,
             Op::RDTSCP => self.rdtscp()?,
@@ -4552,24 +4666,6 @@ impl<'a> Exec<'a> {
             // and it becomes a field. Reaching here would be a decoder bug,
             // and doing nothing is the least harmful way to say so.
             Op::REX => {}
-            op if op.is_cmov() => {
-                if !self.cfg.features.cmov {
-                    return Err(Fault::bare(VEC_UD));
-                }
-                let cc = op.condition_code().unwrap_or(0);
-                let value = self.read_arg(f, insn.src, size)?;
-                // The destination is written **either way**: a `CMOV` whose
-                // condition is false still zero-extends a 32-bit destination
-                // into its 64-bit register, because the write happens and only
-                // the value is selected. Writing back what was read is how
-                // that stays true without a second code path.
-                let value = if self.condition(cc) {
-                    value
-                } else {
-                    self.read_arg(f, insn.dst, size)?
-                };
-                self.write_arg(f, insn.dst, size, value)?;
-            }
             // The three read-modify-writes, and each is still a **read then a
             // write** with a window between them — but the window is now
             // closed against another master's locked access, because
@@ -4643,52 +4739,7 @@ impl<'a> Exec<'a> {
                     self.state.regs.set_dword(index, value.swap_bytes());
                 }
             }
-            Op::LEA => {
-                // A register is not an address: "#UD If source operand is
-                // not a memory location" (*Intel SDM* volume 2, `LEA`), in
-                // every mode. An 8086 has no invalid-opcode exception and
-                // stores the address its last instruction computed, which is
-                // what the corpus holds it to.
-                if f.rm_is_register() && !self.legacy() {
-                    return Err(Fault::bare(VEC_UD));
-                }
-                let offset = self.ea().1;
-                // The address size decides how much of the address exists; the
-                // operand size decides how much of it is stored.
-                let offset = offset & Self::mask(f.addrsize);
-                self.write_arg(f, insn.dst, f.opsize, offset)?;
-            }
             Op::LES | Op::LDS | Op::LSS | Op::LFS | Op::LGS => self.load_far_pointer(f)?,
-            Op::PUSH => self.push_op(f)?,
-            Op::POP => {
-                let value = self.pop(f.opsize)?;
-                // *Intel SDM* volume 2, `POP`: "If the ESP register is used as
-                // a base register for addressing a destination operand in
-                // memory, the POP instruction computes the effective address
-                // of the operand **after** it increments the ESP register."
-                //
-                // So the address is recomputed here rather than reused from
-                // decode. It costs one recomputation on every `POP` to memory
-                // and it is the only way to be right: `pop 0x10(%rsp)` — which
-                // is how a compiler writes `local_irq_save` on x86-64 — stores
-                // eight bytes lower than it should when the address is taken
-                // before the pop, quietly overwriting whatever local lives
-                // there. A Linux kernel does exactly that in `__text_poke`,
-                // loses the argument in the clobbered slot, and dies with a
-                // null-pointer dereference sixteen instructions later
-                // (`tests/pc64_linux.rs`).
-                //
-                // Only 32- and 64-bit addressing can name the stack pointer as
-                // a base at all, so a 16-bit `POP` recomputes the same answer
-                // it already had.
-                if let Some(m) = f.modrm
-                    && !m.is_register()
-                    && insn.dst.uses_modrm_memory()
-                {
-                    self.ea = Some((f.mem_segment(), self.ea_offset(f, m)));
-                }
-                self.write_arg(f, insn.dst, f.opsize, value)?;
-            }
             Op::PUSHA => self.pusha(f)?,
             Op::POPA => self.popa(f)?,
             Op::ENTER => self.enter(f)?,
@@ -4903,32 +4954,13 @@ impl<'a> Exec<'a> {
                 let value = self.state.regs.read(0, width, false) as u32;
                 self.io_write_sized(port, width, value);
             }
-            Op::CALL => self.call_near(f)?,
             Op::CALLF => {
                 let (offset, selector) = self.far_target(f)?;
                 self.far_transfer(selector, offset, true, f.opsize)?;
             }
-            Op::JMP => {
-                let target = match insn.dst {
-                    Arg::Jv | Arg::Jb => self.relative_target(f),
-                    _ => self.read_arg(f, insn.dst, f.opsize)?,
-                };
-                self.jump_near(target, f.opsize)?;
-            }
             Op::JMPF => {
                 let (offset, selector) = self.far_target(f)?;
                 self.far_transfer(selector, offset, false, f.opsize)?;
-            }
-            Op::RET => {
-                let ip = self.pop(f.opsize)?;
-                let extra = if matches!(insn.dst, Arg::Iw | Arg::Iv | Arg::Iz) {
-                    f.imm & 0xffff
-                } else {
-                    0
-                };
-                self.jump_near(ip, f.opsize)?;
-                let sp = self.sp().wrapping_add(extra);
-                self.set_sp(sp);
             }
             Op::RETF => {
                 let extra = if matches!(insn.dst, Arg::Iw | Arg::Iv | Arg::Iz) {
@@ -5092,18 +5124,6 @@ impl<'a> Exec<'a> {
             Op::LAR | Op::LSL => self.lar_lsl(f)?,
             Op::VERR | Op::VERW => self.verify(f)?,
             Op::ARPL => self.arpl(f)?,
-            op if op.is_setcc() => {
-                let cc = op.condition_code().unwrap_or(0);
-                let value = u64::from(self.condition(cc));
-                self.write_arg(f, insn.dst, 1, value)?;
-            }
-            op if op.is_conditional_jump() => {
-                let cc = op.condition_code().unwrap_or(0);
-                if self.condition(cc) {
-                    let target = self.relative_target(f);
-                    self.jump_near(target, f.opsize)?;
-                }
-            }
             op if op.is_string() => self.string(f, size)?,
             // Every operation the table can produce is handled above; this arm
             // exists because `Op` is `#[non_exhaustive]` to the compiler.
@@ -5268,16 +5288,15 @@ impl<'a> Exec<'a> {
     /// for one register keeps it honest — it is the microcode's order, and it
     /// would show up on any other register whose value the push itself
     /// changed.
-    fn push_op(&mut self, f: &Fields) -> Ex<()> {
-        let insn = f.insn;
+    fn push_op(&mut self, f: &Fields, operand: Operand) -> Ex<()> {
         let size = f.opsize;
         if self.legacy() {
             let sp = self.sp().wrapping_sub(u64::from(size)) & 0xffff;
             self.set_sp(sp);
-            let value = self.read_arg(f, insn.dst, size)?;
+            let value = self.read_operand(f, operand, size)?;
             return self.write_mem(seg::SS, sp, size, value);
         }
-        let value = self.read_arg(f, insn.dst, size)?;
+        let value = self.read_operand(f, operand, size)?;
         self.push(value, size)
     }
 

@@ -8221,6 +8221,52 @@ mod long_mode {
         }
 
         #[test]
+        fn simple_integer_faults_keep_the_full_restart_image() {
+            // Each instruction targets an unmapped page. POP has already
+            // read the stack and moved RSP when its destination faults.
+            // CMOV must still fault on its source with a false condition.
+            use ExitAccess::{Read, Write};
+            let cases = [
+                (&[0x0f, 0xb6, 0x03][..], Read),   // movzx eax, byte [rbx]
+                (&[0x48, 0x0f, 0xbf, 0x03], Read), // movsx rax, word [rbx]
+                (&[0x48, 0x63, 0x03], Read),       // movsxd rax, dword [rbx]
+                (&[0x0f, 0x45, 0x03], Read),       // cmovne eax, [rbx]
+                (&[0x0f, 0x94, 0x03], Write),      // sete [rbx]
+                (&[0xff, 0x33], Read),             // push [rbx]
+                (&[0x8f, 0x03], Write),            // pop [rbx]
+            ];
+            for engine in engines() {
+                let mut code = alloc::vec![0xcc]; // stop after the mode switch
+                for (insn, _) in cases {
+                    code.extend_from_slice(insn);
+                }
+                let pc = Pc::long64(engine, &code);
+                pc.cpu
+                    .set_exit_mask(ExitMask::USER.with(ExitReason::BREAKPOINT));
+                let first = pc.exit(100_000).expect("int3");
+                assert_eq!(first.reason, ExitReason::BREAKPOINT);
+                let mut regs = pc.cpu.regs();
+                regs.rax = 0x1122_3344_5566_7788;
+                regs.rbx = 0x80_0000;
+                regs.rsp = 0x18_0000;
+                regs.eflags |= flags::ZF | flags::CF;
+                regs.rip = first.pc + 1;
+                for (insn, access) in cases {
+                    pc.cpu.set_regs(regs);
+                    for _ in 0..2 {
+                        let exit = pc.exit(1000).expect("a page fault");
+                        assert_eq!(exit.reason, ExitReason::FAULT, "{engine:?} {insn:x?}");
+                        assert_eq!(FaultDetail::from_detail(exit.detail).vector, 14);
+                        assert_eq!((exit.pc, exit.len), (regs.rip, insn.len() as u8));
+                        assert_eq!((exit.address, exit.access), (regs.rbx, access));
+                        assert_eq!(pc.cpu.regs(), regs, "{engine:?} {insn:x?}");
+                    }
+                    regs.rip += insn.len() as u64;
+                }
+            }
+        }
+
+        #[test]
         fn a_fault_inside_a_translated_block_exits_where_the_interpreter_does() {
             // A loop hot enough to be translated, walking a pointer off the
             // end of the identity map: the fault happens *inside* a block, and
