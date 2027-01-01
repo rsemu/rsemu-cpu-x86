@@ -920,6 +920,44 @@ fn a_stop_inside_a_repeat_leaves_after_the_iteration_that_asked() {
 }
 
 #[test]
+fn repeated_comparisons_publish_flags_at_watch_stops_and_completion() {
+    use crate::flags::{AF, CF, OF, PF, SF, ZF};
+    let mask = CF | PF | AF | ZF | SF | OF;
+    // 0x80 - 1 = 0x7f overflows and borrows from bit four.
+    for (prefix, data, stopped, finished) in [
+        (0xf2, [0x7e, 1, 0x80], OF | AF, ZF | PF),
+        (0xf3, [0x80, 0x80, 1], ZF | PF, OF | AF),
+    ] {
+        for op in [0xa6, 0xae] {
+            // CMPSB, SCASB
+            let pc = pm32();
+            pc.write(0x7000, &[0x80; 4]);
+            pc.write(0x7100, &data);
+            let mut regs = pc.regs();
+            regs.rcx = 4;
+            regs.rsi = 0x7000;
+            regs.rdi = 0x7100;
+            regs.rax = 0x80;
+            regs.eflags |= CF;
+            pc.cpu.set_regs(regs);
+            load(&pc, at::CODE0, &[&[prefix, op]]);
+            assert!(pc.cpu.set_access_watch(Some(AccessWatch::everything(
+                AccessKinds::LOAD,
+                StopAt::new(Load, 0x7101)
+            ))));
+            assert_eq!(step_to_exit(&pc).unwrap().reason, ExitReason::WATCH);
+            let regs = pc.regs();
+            assert_eq!((regs.rcx, regs.rdi, regs.rip), (2, 0x7102, at::CODE0));
+            assert_eq!(regs.eflags & mask, stopped);
+            assert_eq!(pc.cpu.step_to_exit().1, None);
+            let regs = pc.regs();
+            assert_eq!((regs.rcx, regs.rdi, regs.rip), (1, 0x7103, at::CODE0 + 2));
+            assert_eq!(regs.eflags & mask, finished);
+        }
+    }
+}
+
+#[test]
 fn a_stop_is_dropped_when_the_instruction_faults() {
     let pc = long();
     pc.cpu.set_exit_mask(ExitMask::NONE.with(ExitReason::FAULT));

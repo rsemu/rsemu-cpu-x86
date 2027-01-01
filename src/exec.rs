@@ -6188,14 +6188,100 @@ impl<'a> Exec<'a> {
         } else {
             u64::from(size)
         };
+        // The source of a string move is overridable; its destination is
+        // always `ES:DI`, and no prefix can change that.
+        let src_seg = f.segment(seg::DS);
+        let acc = self.state.regs.read(0, size, false);
+        match op {
+            Op::MOVSB | Op::MOVSW => self.repeat_string(f, |cpu| {
+                let value = cpu.read_mem(src_seg, cpu.si(f), size)?;
+                cpu.write_mem(seg::ES, cpu.di(f), size, value)?;
+                cpu.advance(f, delta, true, true);
+                Ok(())
+            }),
+            Op::CMPSB | Op::CMPSW => self.compare_string(f, size, |cpu| {
+                let a = cpu.read_mem(src_seg, cpu.si(f), size)?;
+                let b = cpu.read_mem(seg::ES, cpu.di(f), size)?;
+                cpu.advance(f, delta, true, true);
+                Ok((a, b))
+            }),
+            Op::STOSB | Op::STOSW => self.repeat_string(f, |cpu| {
+                cpu.write_mem(seg::ES, cpu.di(f), size, acc)?;
+                cpu.advance(f, delta, false, true);
+                Ok(())
+            }),
+            Op::LODSB | Op::LODSW => self.repeat_string(f, |cpu| {
+                let value = cpu.read_mem(src_seg, cpu.si(f), size)?;
+                cpu.state.regs.write(0, size, false, value);
+                cpu.advance(f, delta, true, false);
+                Ok(())
+            }),
+            Op::SCASB | Op::SCASW => self.compare_string(f, size, |cpu| {
+                let b = cpu.read_mem(seg::ES, cpu.di(f), size)?;
+                cpu.advance(f, delta, false, true);
+                Ok((acc, b))
+            }),
+            Op::INSB | Op::INSW => self.repeat_string(f, |cpu| {
+                let port = cpu.state.regs.word(2);
+                let width = Self::io_width(size);
+                cpu.io_access(port, width)?;
+                let value = u64::from(cpu.io_read_sized(port, width));
+                cpu.write_mem(seg::ES, cpu.di(f), size, value)?;
+                cpu.advance(f, delta, false, true);
+                Ok(())
+            }),
+            _ => self.repeat_string(f, |cpu| {
+                let port = cpu.state.regs.word(2);
+                let width = Self::io_width(size);
+                cpu.io_access(port, width)?;
+                let value = cpu.read_mem(src_seg, cpu.si(f), size)?;
+                cpu.io_write_sized(port, width, value as u32);
+                cpu.advance(f, delta, true, false);
+                Ok(())
+            }),
+        }
+    }
+
+    // Only equality decides whether CMPS and SCAS keep going. Compute
+    // the other flags once when the instruction completes or suspends.
+    // A fault rolls flags back to the entry state in repeat_string.
+    #[inline(always)]
+    fn compare_string(
+        &mut self,
+        f: &Fields,
+        size: u8,
+        mut step: impl FnMut(&mut Self) -> Ex<(u64, u64)>,
+    ) -> Ex<()> {
+        let mut last = None;
+        self.repeat_string(f, |cpu| {
+            let (a, b) = step(cpu)?;
+            cpu.set_flag(flags::ZF, (a ^ b) & Self::mask(size) == 0);
+            last = Some((a, b));
+            Ok(())
+        })?;
+        if let Some((a, b)) = last {
+            self.sub(a, b, false, size);
+        }
+        Ok(())
+    }
+
+    // Decode the operation once, including the source segment and any
+    // constant accumulator operand. Each element still goes through the
+    // ordinary memory, I/O, observer and interrupt paths.
+    #[inline(always)]
+    fn repeat_string(&mut self, f: &Fields, mut step: impl FnMut(&mut Self) -> Ex<()>) -> Ex<()> {
         let Some(rep) = f.rep else {
-            return self.string_step(f, size, delta);
+            return step(self);
         };
+        let op = f.insn.op;
+        let clocks = op.clocks();
+        let compare = op.repeat_tests_zf();
         // `REP` with a zero count does nothing at all — not even one
         // iteration.
         let mut done = 0u32;
-        while self.counter(f) != 0 {
-            if let Err(fault) = self.string_step(f, size, delta) {
+        let mut count = self.counter(f);
+        while count != 0 {
+            if let Err(fault) = step(self) {
                 // A fault part-way through a repeat restarts the instruction
                 // with the iterations already done *kept*: the count and both
                 // indexes say how far it got, and `EIP` is back on the prefix
@@ -6217,9 +6303,9 @@ impl<'a> Exec<'a> {
                 };
                 return Err(fault);
             }
-            let count = self.counter(f).wrapping_sub(1);
+            count = count.wrapping_sub(1);
             self.set_counter(f, count);
-            if op.repeat_tests_zf() {
+            if compare {
                 let zf = self.flag(flags::ZF);
                 let stop = match rep {
                     Rep::While => !zf,
@@ -6232,7 +6318,7 @@ impl<'a> Exec<'a> {
             if count == 0 {
                 break;
             }
-            self.charge(op.clocks());
+            self.charge(clocks);
             // A repeat is interruptible between iterations: the processor
             // backs the instruction pointer up to the prefix and re-enters.
             // Modelled as a clean restart; the 8086 erratum where it forgets
@@ -6270,60 +6356,6 @@ impl<'a> Exec<'a> {
             4 => u64::from(self.state.regs.dword(7)),
             _ => self.state.regs.rdi,
         }
-    }
-
-    fn string_step(&mut self, f: &Fields, size: u8, delta: u64) -> Ex<()> {
-        let op = f.insn.op;
-        // The source of a string move is overridable; its destination is
-        // always `ES:DI`, and no prefix can change that.
-        let src_seg = f.segment(seg::DS);
-        let si = self.si(f);
-        let di = self.di(f);
-        let acc = self.state.regs.read(0, size, false);
-        match op {
-            Op::MOVSB | Op::MOVSW => {
-                let value = self.read_mem(src_seg, si, size)?;
-                self.write_mem(seg::ES, di, size, value)?;
-                self.advance(f, delta, true, true);
-            }
-            Op::CMPSB | Op::CMPSW => {
-                let a = self.read_mem(src_seg, si, size)?;
-                let b = self.read_mem(seg::ES, di, size)?;
-                self.sub(a, b, false, size);
-                self.advance(f, delta, true, true);
-            }
-            Op::STOSB | Op::STOSW => {
-                self.write_mem(seg::ES, di, size, acc)?;
-                self.advance(f, delta, false, true);
-            }
-            Op::LODSB | Op::LODSW => {
-                let value = self.read_mem(src_seg, si, size)?;
-                self.state.regs.write(0, size, false, value);
-                self.advance(f, delta, true, false);
-            }
-            Op::SCASB | Op::SCASW => {
-                let b = self.read_mem(seg::ES, di, size)?;
-                self.sub(acc, b, false, size);
-                self.advance(f, delta, false, true);
-            }
-            Op::INSB | Op::INSW => {
-                let port = self.state.regs.word(2);
-                let width = Self::io_width(size);
-                self.io_access(port, width)?;
-                let value = u64::from(self.io_read_sized(port, width));
-                self.write_mem(seg::ES, di, size, value)?;
-                self.advance(f, delta, false, true);
-            }
-            _ => {
-                let port = self.state.regs.word(2);
-                let width = Self::io_width(size);
-                self.io_access(port, width)?;
-                let value = self.read_mem(src_seg, si, size)?;
-                self.io_write_sized(port, width, value as u32);
-                self.advance(f, delta, true, false);
-            }
-        }
-        Ok(())
     }
 
     fn advance(&mut self, f: &Fields, delta: u64, si: bool, di: bool) {
