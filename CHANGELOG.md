@@ -10,6 +10,20 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.17](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.16...v0.4.17) - 2027-01-01
+
+### Added
+
+- expose x86 execution, fault and translation counters to monitors
+
+### Fixed
+
+- check ENTER stack operands in order and report the first fault address
+
+### Other
+
+- predecode base-register memory operands in 32- and 64-bit address modes
+- borrow x86 execution plans and combine in-page cycle accounting
 ## [0.4.16](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.15...v0.4.16) - 2026-12-31
 
 ### Fixed
