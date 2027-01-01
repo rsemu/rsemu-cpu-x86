@@ -6205,8 +6205,16 @@ impl<'a> Exec<'a> {
                 // therefore now, not where the instruction began — and an
                 // iteration faults before it moves an index, which is what
                 // makes the live register file the completed-iterations one.
-                self.entry = self.state.regs;
-                self.entry.rip = self.start_ip;
+                //
+                // The same REP specification restores the pre-instruction
+                // flags for a fault in REPE/REPNE CMPS or SCAS. Other
+                // string operations leave flags alone. An interrupt between
+                // iterations below still sees the last comparison's result.
+                self.entry = Regs {
+                    rip: self.start_ip,
+                    eflags: self.entry.eflags,
+                    ..self.state.regs
+                };
                 return Err(fault);
             }
             let count = self.counter(f).wrapping_sub(1);

@@ -8263,6 +8263,58 @@ mod long_mode {
         }
 
         #[test]
+        fn a_faulting_repeated_comparison_restores_the_entry_flags() {
+            // Intel SDM Vol. 2, REP/REPE/REPNE. The count and indexes
+            // advance, but the interrupted comparison's flags roll back.
+            for engine in engines() {
+                for op in [0xa6, 0xa7, 0xae, 0xaf] {
+                    for prefix in [0xf2, 0xf3] {
+                        let code = [
+                            0xbf, 0xfc, 0xff, 0x3f, 0, // mov edi, 0x3ffffc
+                            0xbe, 0, 0, 0x30, 0, // mov esi, 0x300000
+                            0xb9, 8, 0, 0, 0, // mov ecx, 8
+                            0x31, 0xc0, // xor eax, eax
+                            0xf9, // stc: both ZF and CF set
+                            prefix, op, 0xf4,
+                        ];
+                        let prefix_ip = la::CODE64 + 18;
+                        let mask = flags::ZF | flags::CF;
+                        let compared = if op & 1 == 0 { 4 } else { 1 };
+                        for deliver in [false, true] {
+                            let pc = Pc::long64(engine, &code);
+                            pc.write(0x30_0000, &[0; 8]);
+                            // REPE consumes equal data, REPNE unequal.
+                            pc.write(0x3f_fffc, &[u8::from(prefix == 0xf2); 4]);
+                            let saved = if deliver {
+                                pc.idt64(14, 0x20, la::HANDLER);
+                                pc.write(la::HANDLER, &[0xf4]);
+                                pc.run(400);
+                                let regs = pc.cpu.regs();
+                                assert_eq!(regs.rip, la::HANDLER + 1);
+                                assert_eq!(pc.read64(regs.rsp + 8), prefix_ip);
+                                pc.read64(regs.rsp + 24) as u32
+                            } else {
+                                pc.cpu.set_exit_mask(ExitMask::USER);
+                                let exit = pc.exit(100_000).expect("page fault");
+                                assert_eq!((exit.pc, exit.address), (prefix_ip, 0x40_0000));
+                                assert_eq!(exit.access, ExitAccess::Read);
+                                pc.cpu.regs().eflags
+                            };
+                            let regs = pc.cpu.regs();
+                            assert_eq!((regs.rcx, regs.rdi), (8 - compared, 0x40_0000));
+                            assert_eq!(regs.rsi, if op < 0xae { 0x30_0004 } else { 0x30_0000 });
+                            assert_eq!(
+                                saved & mask,
+                                mask,
+                                "{engine:?} {prefix:x} {op:x} deliver={deliver}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn a_repeat_that_faults_keeps_the_iterations_it_completed() {
             // *Intel SDM* volume 2, `REP`: a fault restarts the instruction
             // with the count and the index reflecting what was done.
