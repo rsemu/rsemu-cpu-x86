@@ -10,6 +10,20 @@ rsemu 0.0.29. For the history of this code before 0.1.0, see
 [rsemu's changelog](https://github.com/rsemu/rsemu/blob/master/CHANGELOG.md).
 
 ## [Unreleased]
+## [0.4.19](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.18...v0.4.19) - 2027-01-01
+
+### Added
+
+- measure x86 REP byte throughput across paged 32-bit and long mode engines
+
+### Fixed
+
+- restore entry EFLAGS on faulting repeated CMPS and SCAS
+
+### Other
+
+- compare x86 string operations with native hardware across widths and directions
+- dispatch x86 string operations once and defer comparison flags across repeats
 ## [0.4.18](https://github.com/rsemu/rsemu-cpu-x86/compare/v0.4.17...v0.4.18) - 2027-01-01
 
 ### Added
